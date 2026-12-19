@@ -138,7 +138,11 @@ void up_initial_state(struct tcb_s *tcb)
    * supervisor-mode.
    */
 
+#ifdef ARM_THREADS_FIQ_ENABLED
+  cpsr                   = PSR_MODE_SYS;   /* chip uses FIQ (watchdog) */
+#else
   cpsr                   = PSR_MODE_SYS | PSR_F_BIT;
+#endif
 #endif
 
   /* Enable or disable interrupts, based on user configuration */

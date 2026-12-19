@@ -76,6 +76,9 @@ void up_initialize(void)
   /* Add any extra memory fragments to the memory manager */
 
   arm_addregion();
+#ifdef CONFIG_ARCH_CHIP_MT3351
+  { void mt3351_fbdbg(int, unsigned int); mt3351_fbdbg(50, 0); }
+#endif
 
 #ifdef CONFIG_PM
   /* Initialize the power management subsystem.  This MCU-specific function

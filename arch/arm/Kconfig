@@ -310,6 +310,27 @@ config ARCH_CHIP_LPC31XX
 	---help---
 		NPX LPC31XX architectures (ARM926EJS).
 
+config ARCH_CHIP_MT3351
+	bool "MediaTek MT3351"
+	select ARCH_ARM1136J
+	select ARCH_HAVE_LOWVECTORS
+	select ARCH_HAVE_RESET
+	---help---
+		MediaTek MT3351 (ARM1136J-S, 468 MHz) as used in the Garmin nuvi 52.
+		Port runs MMU/D-cache off (as the stock firmware does) and is started
+		from RAM by the nuvi52 resident boot monitor.
+
+config ARCH_CHIP_STA206X
+	bool "ST STA206x (Cartesio / Nomadik family)"
+	select ARCH_ARM926EJS
+	select ARCH_HAVE_LOWVECTORS
+	select ARCH_HAVE_RESET
+	---help---
+		ST STA206x-class SoC (ARM926EJ-S r0p5, ~351 MHz, Nomadik-style
+		peripherals: PL190 VIC, MTU timers, PL110 LCD, Mentor MUSB) as used
+		in the Garmin nuvi 1390.  Runs MMU off, started from RAM by the
+		nuvi1390 m4 monitor.
+
 config ARCH_CHIP_LPC43XX
 	bool "NXP LPC43XX"
 	select ARCH_CORTEXM4
@@ -1084,7 +1105,7 @@ config ARCH_ARM926EJS
 	select ARCH_DCACHE
 	select ARCH_ICACHE
 	select ARCH_HAVE_MMU
-	select ARCH_USE_MMU
+	select ARCH_USE_MMU if !ARCH_CHIP_STA206X
 	select LIBC_ATOMIC_IRQ
 	---help---
 		Arm926EJ-S is the entry point processor capable of supporting full
@@ -1108,7 +1129,7 @@ config ARCH_ARM1136J
 	select ARCH_DCACHE
 	select ARCH_ICACHE
 	select ARCH_HAVE_MMU
-	select ARCH_USE_MMU
+	select ARCH_USE_MMU if !ARCH_CHIP_MT3351
 	---help---
 		Arm1136J(F)-S is very similar to Arm926EJ-S, but includes an
 		extended pipeline, basic SIMD (Single Instruction Multiple Data)
@@ -1444,6 +1465,8 @@ config ARCH_CHIP
 	default "lpc214x"	if ARCH_CHIP_LPC214X
 	default "lpc2378"	if ARCH_CHIP_LPC2378
 	default "lpc31xx"	if ARCH_CHIP_LPC31XX
+	default "mt3351"	if ARCH_CHIP_MT3351
+	default "sta206x"	if ARCH_CHIP_STA206X
 	default "lpc43xx"	if ARCH_CHIP_LPC43XX
 	default "lpc54xx"	if ARCH_CHIP_LPC54XX
 	default "max326xx"	if ARCH_CHIP_MAX326XX
@@ -1932,6 +1955,12 @@ source "arch/arm/src/lpc2378/Kconfig"
 endif
 if ARCH_CHIP_LPC31XX
 source "arch/arm/src/lpc31xx/Kconfig"
+endif
+if ARCH_CHIP_MT3351
+source "arch/arm/src/mt3351/Kconfig"
+endif
+if ARCH_CHIP_STA206X
+source "arch/arm/src/sta206x/Kconfig"
 endif
 if ARCH_CHIP_LPC43XX
 source "arch/arm/src/lpc43xx/Kconfig"

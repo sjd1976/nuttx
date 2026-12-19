@@ -177,6 +177,21 @@ config ARCH_BOARD_GD32VW553_HMQ
 		GD32VW553K-HMQ devkit (GD32VW553HMQ6, QFN40,
 		4 MB flash, on-board USB/Serial to UART0).
 
+config ARCH_BOARD_NUVI52
+	bool "Garmin nuvi 52 (MediaTek MT3351)"
+	depends on ARCH_CHIP_MT3351
+	---help---
+		Garmin nuvi 52 GPS: MT3351, 32 MB RAM, 480x272 touch LCD, 4 GB eMMC.
+		NuttX is started from RAM via the usbdebug resident monitor; console over USB.
+
+config ARCH_BOARD_NUVI1390
+	bool "Garmin nuvi 1390 (ST STA206x)"
+	depends on ARCH_CHIP_STA206X
+	select ARCH_HAVE_POWEROFF
+	---help---
+		Garmin nuvi 1390: ARM926 @351 MHz, 64 MB RAM, 480x272 touch LCD.
+		NuttX is started from RAM via the m4 USB monitor; console over USB.
+
 config ARCH_BOARD_C5471EVM
 	bool "Spectrum Digital C5471 evaluation board"
 	depends on ARCH_CHIP_C5471
@@ -4217,6 +4232,8 @@ config ARCH_BOARD
 	default "bambino-200e"                 if ARCH_BOARD_BAMBINO_200E
 	default "bl602evb"                     if ARCH_BOARD_BL602EVB
 	default "c5471evm"                     if ARCH_BOARD_C5471EVM
+	default "nuvi52"                       if ARCH_BOARD_NUVI52
+	default "nuvi1390"                     if ARCH_BOARD_NUVI1390
 	default "ci20"                         if ARCH_BOARD_CI20
 	default "circuit-express"              if ARCH_BOARD_CIRCUIT_EXPRESS
 	default "clicker2-stm32"               if ARCH_BOARD_CLICKER2_STM32
@@ -4692,6 +4709,12 @@ source "boards/arm/am67/t3-gem-o1/Kconfig"
 endif
 if ARCH_BOARD_C5471EVM
 source "boards/arm/c5471/c5471evm/Kconfig"
+endif
+if ARCH_BOARD_NUVI52
+source "boards/arm/mt3351/nuvi52/Kconfig"
+endif
+if ARCH_BOARD_NUVI1390
+source "boards/arm/sta206x/nuvi1390/Kconfig"
 endif
 if ARCH_BOARD_CI20
 source "boards/mips/jz4780/ci20/Kconfig"
