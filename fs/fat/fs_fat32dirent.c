@@ -1158,14 +1158,21 @@ static int fat_path2dirname(FAR const char **path,
        *   - we are creating file on NuttX -> write it as short file name
        */
 
-      if (strlen((FAR const char *)dirinfo->fd_lfname) <= DIR_MAXFNAME)
+      /* nuvi52 fix: an 8.3 name is up to 12 characters long including
+       * the dot ("DSCF0001.JPG"); the old "<= DIR_MAXFNAME" (11) test
+       * skipped the short-name form for those, so files that only have a
+       * short entry (cameras) could be listed but never opened.  The copy
+       * is now NUL terminated as well.
+       */
+
+      if (strlen((FAR const char *)dirinfo->fd_lfname) <= DIR_MAXFNAME + 1)
         {
           /* Get short file name for given path */
 
-          char name[DIR_MAXFNAME];
+          char name[DIR_MAXFNAME + 2];
           FAR const char *tmp;
 
-          memcpy(name, dirinfo->fd_lfname, DIR_MAXFNAME);
+          strlcpy(name, (FAR const char *)dirinfo->fd_lfname, sizeof(name));
           tmp = (FAR const char *)name;
           if (fat_parsesfname(&tmp, dirinfo, NULL) != OK)
             {
@@ -2385,7 +2392,8 @@ static int fat_putlfname(FAR struct fat_mountpt_s *fs,
    * index for the entire cluster. We need to add that offset
    */
 
-  startsector = fat_cluster2sector(fs, dirinfo->dir.fd_currcluster);
+  startsector = dirinfo->dir.fd_currcluster == 0 ? fs->fs_rootbase :
+                fat_cluster2sector(fs, dirinfo->dir.fd_currcluster);
   dirinfo->dir.fd_index += (dirinfo->dir.fd_currsector - startsector) *
                            DIRSEC_NDIRS(fs);
 
@@ -2859,6 +2867,10 @@ int fat_allocatedirentry(FAR struct fat_mountpt_s *fs,
         {
           return cluster;
         }
+      else if (cluster == 0)
+        {
+          return -ENOSPC;
+        }
 
       /* Flush out any cached data in fs_buffer.. we are going to use
        * it to initialize the new directory cluster.
@@ -2924,7 +2936,8 @@ int fat_freedirentry(FAR struct fat_mountpt_s *fs, struct fat_dirseq_s *seq)
    * cluster.
    */
 
-  startsector        = fat_cluster2sector(fs, dir.fd_currcluster);
+  startsector        = dir.fd_currcluster == 0 ? fs->fs_rootbase :
+                       fat_cluster2sector(fs, dir.fd_currcluster);
   dir.fd_index      += (dir.fd_currsector - startsector) * DIRSEC_NDIRS(fs);
 
   /* Free all of the directory entries used for the sequence of long file

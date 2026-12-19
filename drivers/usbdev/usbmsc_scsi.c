@@ -415,8 +415,32 @@ static inline int usbmsc_cmdtestunitready(FAR struct usbmsc_dev_s *priv)
 {
   int ret;
 
+  FAR struct usbmsc_lun_s *lun;
+
   priv->u.alloclen = 0;
   ret = usbmsc_setupcmd(priv, 6, USBMSC_FLAGS_DIRNONE);
+
+  /* nuvi52: report an empty LUN as "medium not present" and a newly bound
+   * one once as "medium may have changed", so the host notices media
+   * being exchanged with usbmsc_bindlun()/usbmsc_unbindlun().
+   */
+
+  lun = priv->lun;
+  if (ret == OK && lun != NULL)
+    {
+      if (lun->inode == NULL)
+        {
+          lun->sd = SCSI_KCQNR_MEDIANOTPRESENT;
+          ret = -ENODEV;
+        }
+      else if (lun->uad != SCSI_KCQ_NOSENSE)
+        {
+          lun->sd  = lun->uad;
+          lun->uad = SCSI_KCQ_NOSENSE;
+          ret = -EINVAL;
+        }
+    }
+
   return ret;
 }
 
@@ -935,6 +959,12 @@ static int inline usbmsc_cmdmodesense6(FAR struct usbmsc_dev_s *priv,
  *
  ****************************************************************************/
 
+#ifdef CONFIG_USBMSC_REMOVABLE
+void weak_function board_usbmsc_eject(void)
+{
+}
+#endif
+
 static inline int usbmsc_cmdstartstopunit(FAR struct usbmsc_dev_s *priv)
 {
   int ret;
@@ -944,6 +974,17 @@ static inline int usbmsc_cmdstartstopunit(FAR struct usbmsc_dev_s *priv)
                         USBMSC_FLAGS_DIRNONE);
   if (ret == OK)
     {
+#ifdef CONFIG_USBMSC_REMOVABLE
+      /* Host "eject" (LoEj = 1, Start = 0): let the board react (e.g. take
+       * the medium back) once this command has completed.
+       */
+
+      if ((priv->cdb[4] & 0x03) == 0x02)
+        {
+          board_usbmsc_eject();
+        }
+#endif
+
 #ifndef CONFIG_USBMSC_REMOVABLE
       FAR struct usbmsc_lun_s *lun = priv->lun;
 
@@ -1968,6 +2009,7 @@ static int usbmsc_cmdparsestate(FAR struct usbmsc_dev_s *priv)
   /* No data is buffered */
 
   priv->nsectbytes   = 0;
+  priv->iobufbytes   = 0;
   priv->nreqbytes    = 0;
 
   /* Get exclusive access to the block driver */
@@ -2283,6 +2325,7 @@ static int usbmsc_cmdreadstate(FAR struct usbmsc_dev_s *priv)
   FAR struct usbmsc_req_s *privreq;
   FAR struct usbdev_req_s *req;
   irqstate_t flags;
+  uint32_t nrbufs;
   ssize_t nread;
   FAR uint8_t *src;
   FAR uint8_t *dest;
@@ -2300,12 +2343,18 @@ static int usbmsc_cmdreadstate(FAR struct usbmsc_dev_s *priv)
 
       /* Is the I/O buffer empty? */
 
-      if (priv->nsectbytes <= 0)
+      if (priv->nsectbytes == 0)
         {
-          /* Yes.. read the next sector */
+#ifdef CONFIG_USBMSC_WRMULTIPLE
+          nrbufs = MIN(priv->u.xfrlen, priv->iosize / lun->sectorsize);
+#else
+          nrbufs = 1;
+#endif
+          /* Yes.. read the next batch of sectors */
 
-          nread = USBMSC_DRVR_READ(lun, priv->iobuffer, priv->sector, 1);
-          if (nread < 0)
+          nread = USBMSC_DRVR_READ(lun, priv->iobuffer, priv->sector,
+                                   nrbufs);
+          if (nread <= 0)
             {
               usbtrace(TRACE_CLSERROR(USBMSC_TRACEERR_CMDREADREADFAIL),
                        -nread);
@@ -2314,9 +2363,10 @@ static int usbmsc_cmdreadstate(FAR struct usbmsc_dev_s *priv)
               break;
             }
 
-          priv->nsectbytes = lun->sectorsize;
-          priv->u.xfrlen--;
-          priv->sector++;
+          priv->iobufbytes = lun->sectorsize * nread;
+          priv->nsectbytes = priv->iobufbytes;
+          priv->u.xfrlen  -= nread;
+          priv->sector    += nread;
         }
 
       /* Dequeue a request under spinlock to ensure exclusive ownership */
@@ -2338,7 +2388,7 @@ static int usbmsc_cmdreadstate(FAR struct usbmsc_dev_s *priv)
        * OR (2) all of the data available in the sector buffer.
        */
 
-      src    = &priv->iobuffer[lun->sectorsize - priv->nsectbytes];
+      src    = &priv->iobuffer[priv->iobufbytes - priv->nsectbytes];
       dest   = &req->buf[priv->nreqbytes];
 
       nbytes = MIN(priv->bulkinreqlen - priv->nreqbytes, priv->nsectbytes);
@@ -2371,13 +2421,19 @@ static int usbmsc_cmdreadstate(FAR struct usbmsc_dev_s *priv)
             {
               usbtrace(TRACE_CLSERROR(USBMSC_TRACEERR_CMDREADSUBMIT),
                        (uint16_t)-ret);
-              lun->sd     = SCSI_KCQME_UNRRE1;
-              lun->sdinfo = priv->sector;
+              lun->sd         = SCSI_KCQME_UNRRE1;
+              lun->sdinfo     = priv->sector;
+              priv->nreqbytes = 0;
 
-              /* Return request to list on failure */
+              /* Return request to list on failure if not already reclaimed */
 
               flags = spin_lock_irqsave(&priv->spinlock);
-              sq_addfirst((FAR sq_entry_t *)privreq, &priv->wrreqlist);
+              if (req->priv != NULL)
+                {
+                  req->priv = NULL;
+                  sq_addfirst((FAR sq_entry_t *)privreq, &priv->wrreqlist);
+                }
+
               spin_unlock_irqrestore(&priv->spinlock, flags);
               break;
             }
@@ -2490,20 +2546,21 @@ static int usbmsc_cmdwritestate(FAR struct usbmsc_dev_s *priv)
           dest = &priv->iobuffer[priv->nsectbytes];
 
 #ifdef CONFIG_USBMSC_WRMULTIPLE
-          /* nbytes may end up being zero, after which the loop no longer
-           * proceeds but will be stuck forever.  Make sure nbytes isn't
-           * zero.
+          /* Fill the I/O buffer up to the sectors still to be written in
+           * this chunk (at most NWRREQS), never beyond: request sizes
+           * (maxpacket, then bulkoutreqlen) need not divide the buffer, and
+           * copying whole requests overran the buffer and dropped the
+           * excess at the flush - the host's data then never added up and
+           * the transfer hung (nuvi1390, 2026-12-18).  The rest of the
+           * request is copied after the flush (inner loop).
            */
 
-          if (lun->sectorsize > priv->nsectbytes)
-            {
-              nbytes = MIN(lun->sectorsize - priv->nsectbytes,
-                           priv->nreqbytes);
-            }
-          else
-            {
-              nbytes = priv->nreqbytes;
-            }
+          {
+            uint32_t cap = lun->sectorsize *
+                           MIN(priv->u.xfrlen, CONFIG_USBMSC_NWRREQS);
+
+            nbytes = MIN(cap - priv->nsectbytes, priv->nreqbytes);
+          }
 #else
           nbytes = MIN(lun->sectorsize - priv->nsectbytes, priv->nreqbytes);
 #endif
@@ -2711,6 +2768,16 @@ static int usbmsc_cmdfinishstate(FAR struct usbmsc_dev_s *priv)
                   {
                     usbtrace(TRACE_CLSERROR(USBMSC_TRACEERR_CMDFINISHSUBMIT),
                              (uint16_t)-ret);
+
+                    flags = spin_lock_irqsave(&priv->spinlock);
+                    if (req->priv != NULL)
+                      {
+                        req->priv = NULL;
+                        sq_addlast((FAR sq_entry_t *)privreq,
+                                   &priv->wrreqlist);
+                      }
+
+                    spin_unlock_irqrestore(&priv->spinlock, flags);
                   }
                 else
                   {
@@ -2906,7 +2973,12 @@ static int usbmsc_cmdstatusstate(FAR struct usbmsc_dev_s *priv)
       usbtrace(TRACE_CLSERROR(USBMSC_TRACEERR_SNDSTATUSSUBMIT),
                (uint16_t)-ret);
       flags = spin_lock_irqsave(&priv->spinlock);
-      sq_addlast((FAR sq_entry_t *)privreq, &priv->wrreqlist);
+      if (req->priv != NULL)
+        {
+          req->priv = NULL;
+          sq_addlast((FAR sq_entry_t *)privreq, &priv->wrreqlist);
+        }
+
       spin_unlock_irqrestore(&priv->spinlock, flags);
     }
 
