@@ -471,6 +471,13 @@ static void idle_group_initialize(void)
  *
  ****************************************************************************/
 
+#ifdef CONFIG_ARCH_CHIP_MT3351
+void mt3351_fbdbg(int step, unsigned int rgb565);
+#  define CKP(n) mt3351_fbdbg(n, 0)
+#else
+#  define CKP(n)
+#endif
+
 void nx_start(void)
 {
   int i;
@@ -610,21 +617,25 @@ void nx_start(void)
   /* Initialize the POSIX timer facility (if included in the link) */
 
   clock_initialize();
+  CKP(40);
 
 #ifndef CONFIG_DISABLE_POSIX_TIMERS
   timer_initialize();
+  CKP(41);
 #endif
 
   /* Initialize the signal facility (if in link) */
 
 #ifndef CONFIG_DISABLE_ALL_SIGNALS
   nxsig_initialize();
+  CKP(42);
 #endif
 
 #if !defined(CONFIG_DISABLE_MQUEUE) || !defined(CONFIG_DISABLE_MQUEUE_SYSV)
   /* Initialize the named message queue facility (if in link) */
 
   nxmq_initialize();
+  CKP(43);
 #endif
 
 #ifdef CONFIG_NET
@@ -637,6 +648,7 @@ void nx_start(void)
   /* Initialize the binfmt system */
 
   binfmt_initialize();
+  CKP(44);
 #endif
 
   /* Initialize Hardware Facilities *****************************************/
@@ -648,10 +660,12 @@ void nx_start(void)
    */
 
   up_initialize();
+  CKP(45);
 
   /* Initialize common drivers */
 
   drivers_initialize();
+  CKP(46);
 
 #ifdef CONFIG_BOARD_EARLY_INITIALIZE
   /* Call the board-specific up_initialize() extension to support

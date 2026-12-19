@@ -1,0 +1,71 @@
+############################################################################
+# arch/arm/src/sta206x/Make.defs
+#
+# SPDX-License-Identifier: Apache-2.0
+#
+############################################################################
+
+include arm/Make.defs
+
+HEAD_ASRC  = arm_nommuhead.S
+
+CHIP_CSRCS  = sta206x_irq.c sta206x_timerisr.c sta206x_usbcon.c sta206x_reset.c
+CHIP_ASRCS  = sta206x_earlyvec.S
+
+ifeq ($(CONFIG_STA206X_WDOG),y)
+CHIP_CSRCS += sta206x_crash.c
+endif
+
+ifeq ($(CONFIG_STA206X_IDLE_WFI),y)
+CHIP_CSRCS += sta206x_idle.c
+endif
+
+ifeq ($(CONFIG_STA206X_FB),y)
+CHIP_CSRCS += sta206x_fb.c
+endif
+
+ifeq ($(CONFIG_STA206X_PMIC),y)
+CHIP_CSRCS += sta206x_pmic.c sta206x_touch.c sta206x_backlight.c sta206x_power.c
+endif
+
+ifeq ($(CONFIG_STA206X_DCACHE),y)
+CHIP_CSRCS += sta206x_mmu.c
+endif
+
+ifeq ($(CONFIG_STA206X_MNAND),y)
+CHIP_CSRCS += sta206x_mnand.c
+endif
+
+# Locally extracted blobs (tools/extract_blobs.py); override with
+# make STA206X_BLOB_DIR=/path/to/dir.
+STA206X_BLOB_DIR ?= $(TOPDIR)/../blobs/nuvi1390
+
+ifeq ($(CONFIG_STA206X_BC5),y)
+CHIP_CSRCS += sta206x_bc5.c sta206x_pcm.c
+# RoadTunes PS key set cut locally from Garmin's navigator (never committed):
+#   python3 tools/extract_blobs.py --device 1390 --gcd PATH_TO_630.gcd
+# Optional: without it the BC5 runs unconfigured (factory name, no pairing).
+STA206X_BC5_PSFILE := $(wildcard $(realpath $(STA206X_BLOB_DIR))/bc5ps.bin)
+ifneq ($(STA206X_BC5_PSFILE),)
+CFLAGS += -DSTA206X_BC5_PSFILE=\"$(STA206X_BC5_PSFILE)\"
+endif
+endif
+
+ifeq ($(CONFIG_RTC),y)
+CHIP_CSRCS += sta206x_rtc.c
+endif
+
+ifeq ($(CONFIG_STA206X_USBDEV),y)
+CHIP_CSRCS += sta206x_usbdev.c
+endif
+
+ifeq ($(CONFIG_STA206X_GPS),y)
+# Garmin's GPS coprocessor images, cut locally (never committed):
+#   python3 tools/extract_blobs.py --device 1390 --gcd PATH_TO_630.gcd
+STA206X_GPS_IMGDIR := $(realpath $(STA206X_BLOB_DIR))
+ifeq ($(wildcard $(STA206X_GPS_IMGDIR)/gpsA.bin),)
+$(error CONFIG_STA206X_GPS: GPS images missing - run: python3 tools/extract_blobs.py --device 1390 --gcd PATH_TO_630.gcd)
+endif
+CFLAGS += -DSTA206X_GPS_IMGDIR=\"$(STA206X_GPS_IMGDIR)\"
+CHIP_CSRCS += sta206x_gps.c
+endif

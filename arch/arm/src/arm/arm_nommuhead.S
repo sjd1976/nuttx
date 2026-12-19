@@ -59,6 +59,73 @@
 	.global __start
 	.type	__start, #function
 __start:
+#ifdef CONFIG_ARCH_CHIP_STA206X
+	/* nuvi1390: r0 = API table of the m4 monitor (in its image, 0x60000..
+	 * 0x7ffff).  Anything else = a second entry (e.g. a jump through NULL):
+	 * record lr/cpsr/sp/r0 at 0x03df0000 and stop.
+	 */
+
+	sub		r1, r0, #0x60000
+	cmp		r1, #0x20000
+	blo		1f
+	ldr		r1, =0x03df0000
+	str		lr, [r1]
+	mrs		r2, cpsr
+	str		r2, [r1, #4]
+	str		sp, [r1, #8]
+	str		r0, [r1, #12]
+	ldr		r2, =0x5eca11ed
+	str		r2, [r1, #16]
+2:	b		2b
+1:
+	ldr		r1, =g_sta206x_bootarg
+	str		r0, [r1]
+#endif
+#ifdef CONFIG_ARCH_CHIP_MT3351
+	/* nuvi52: r0 = API table of the usbdebug resident monitor that started us
+	 * from RAM.  Save it before anything else (g_mt3351_bootarg is in .data,
+	 * so the BSS clear below does not touch it).
+	 */
+
+	/* A second entry (e.g. a call through a NULL pointer reaching the
+	 * vector at 0) has r0 = 0: record lr/cpsr/sp at 0x11f01060 (survives
+	 * a watchdog reset) and stop, so the watchdog restarts the unit.
+	 */
+
+	cmp		r0, #0x10000000
+	bhs		1f
+	ldr		r1, =0x11f01060
+	str		lr, [r1]
+	mrs		r2, cpsr
+	str		r2, [r1, #4]
+	str		sp, [r1, #8]
+	ldr		r2, =0x5eca11ed
+	str		r2, [r1, #12]
+2:	b		2b
+1:
+	ldr		r1, =g_mt3351_bootarg
+	str		r0, [r1]
+
+	/* ARMv6 unaligned-access model: U=1 (bit 22), A=0 (bit 1).  The loader
+	 * leaves U=0 (legacy rotated loads), which silently corrupts any
+	 * unaligned access GCC or hand-written code may make.
+	 */
+
+	mrc		p15, 0, r1, c1, c0, 0
+	orr		r1, r1, #0x00400000
+	bic		r1, r1, #0x00000002
+	mcr		p15, 0, r1, c1, c0, 0
+
+#ifdef CONFIG_MT3351_ICACHE_OFF
+	/* Experiment: run with the I-cache disabled (c1 bit 12 = 0), to take
+	 * cache coherency of the RAM-loaded image out of the picture.
+	 */
+
+	mrc		p15, 0, r1, c1, c0, 0
+	bic		r1, r1, #0x1000
+	mcr		p15, 0, r1, c1, c0, 0
+#endif
+#endif
 
 	/* First, setup initial processor mode */
 
@@ -99,7 +166,15 @@ __start:
 
 	mov		fp, #0
 
-#ifdef USE_EARLYSERIALINIT
+#if defined(CONFIG_ARCH_CHIP_STA206X)
+	bl		sta206x_earlyinit
+#elif defined(CONFIG_ARCH_CHIP_MT3351)
+	/* MMU/D-cache, early vectors, console ring, debug watchdog: needed in
+	 * every configuration, not only with a serial console.
+	 */
+
+	bl		mt3351_earlyinit
+#elif defined(USE_EARLYSERIALINIT)
 	bl		arm_earlyserialinit
 #endif
 

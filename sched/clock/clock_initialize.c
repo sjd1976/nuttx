@@ -201,6 +201,13 @@ static void clock_inittime(FAR const struct timespec *tp)
  *
  ****************************************************************************/
 
+#ifdef CONFIG_ARCH_CHIP_MT3351
+void mt3351_fbdbg(int step, unsigned int rgb565);
+#  define CKP(n) mt3351_fbdbg(n, 0)
+#else
+#  define CKP(n)
+#endif
+
 void clock_initialize(void)
 {
   sched_trace_begin();
@@ -211,6 +218,7 @@ void clock_initialize(void)
   /* Initialize the system timer interrupt */
 
   up_timer_initialize();
+  CKP(47);
 #endif
 
 #if defined(CONFIG_RTC)
@@ -219,6 +227,7 @@ void clock_initialize(void)
    */
 
   up_rtc_initialize();
+  CKP(48);
 
 #endif
 
@@ -227,6 +236,7 @@ void clock_initialize(void)
   /* Initialize the time value to match the RTC */
 
   clock_inittime(NULL);
+  CKP(49);
 #endif
 
 #ifdef CONFIG_SCHED_CPULOAD_SYSCLK

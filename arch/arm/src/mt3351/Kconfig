@@ -1,0 +1,193 @@
+#
+# For a description of the syntax of this configuration file,
+# see the file kconfig-language.txt in the NuttX tools repository.
+#
+
+comment "MT3351 Configuration Options"
+
+config MT3351_FBDBG
+	bool "Boot progress squares on the LCD"
+	default y
+	---help---
+		Paint small coloured squares along the top of the 480x272 framebuffer
+		at each early boot step (useful before the USB console works).
+
+config MT3351_ICACHE_OFF
+	bool "Run with the I-cache disabled (debug experiment)"
+	default n
+
+config MT3351_WDT_KEEPALIVE
+	bool "Watchdog: reset the unit if interrupts stop for 10 s"
+	default n
+	depends on MT3351_WDT_AUTORESET = 0
+	---help---
+		Arms the 10 s hardware watchdog at boot and feeds it from the
+		timer interrupt for as long as NuttX runs.  A crash, a panic or a
+		hang with interrupts off then returns the unit to the usbdebug
+		monitor (and, from flash, to a fresh boot) instead of freezing it.
+
+config MT3351_WDT_AUTORESET
+	int "Debug: arm the watchdog at boot, reset after N seconds (0 = off)"
+	default 0
+	range 0 600
+	---help---
+		Bring-up aid: the hardware watchdog (0x80003000) is armed early and
+		never fed, so the unit resets back to the usbdebug monitor after N
+		seconds whatever NuttX does.  The hardware timeout is min(N,10) s;
+		above 10 s the timer interrupt feeds it until N-10 s, so a dead
+		kernel still resets within 10 s.
+
+config MT3351_FB
+	bool "Framebuffer /dev/fb0 (480x272 RGB565, as set up by the loader)"
+	default n
+
+config MT3351_TOUCH
+	bool "Resistive touchscreen /dev/input0"
+	default n
+	depends on INPUT
+	select INPUT_TOUCHSCREEN
+
+config MT3351_FBSNAP_SEC
+	int "Debug: copy the screen to 0x11100000 N seconds after boot (0 = off)"
+	default 0
+	---help---
+		Pairs with MT3351_WDT_AUTORESET: DRAM survives the watchdog reset, so
+		tools/nuvi52/fbsnap.py can read the screenshot back through the monitor.
+
+config MT3351_DCACHE
+	bool "Enable MMU (flat map) + D-cache"
+	default n
+	---help---
+		See mt3351_mmu.c.  DRAM below 0x11c00000 write-back cached,
+		0x11c00000-0x11ffffff (framebuffers) non-cacheable, rest strongly
+		ordered.
+
+config MT3351_GPS
+	bool "GPS core UART (/dev/gps0)"
+	default n
+	---help---
+		Raw byte channel to the on-chip GPS core on UART1 (0x80026000),
+		power on GPIO 60, RX drained from the 1 kHz tick.  The protocol
+		runs in user space (apps/examples/nuvigps).
+
+config MT3351_SDCARD
+	bool "microSD card (MSDC host 2, read/write)"
+	default n
+	---help---
+		Polled PIO block driver for the microSD slot (MSDC host 2,
+		0x80030000) as /dev/mmcsd0.
+
+config MT3351_EMMC
+	bool "Read-only eMMC block driver (/dev/mmcblk0, /dev/garmin)"
+	default n
+	---help---
+		Polled, READ-ONLY access to the eMMC on MSDC host 0, using the
+		card state the boot loader leaves behind.  Only CMD13/CMD17 can be
+		issued; there is no write path.  /dev/garmin is the FAT32 volume
+		that USB mass storage exposes (eMMC sector 118784 onward).
+
+config MT3351_CHARGER
+	bool "Battery charger (Garmin's charge control)"
+	default n
+	---help---
+		Switches the on-chip charger on with USB power: 50 mA pre-charge
+		for a deeply discharged pack (max 30 min), then 450 mA until the
+		battery is full (max 8 h), only inside GarminOS's USB-voltage and
+		battery-temperature windows.  /dev/power reports chg=STATE.
+
+config MT3351_CHARGER_MA
+	int "Normal charge current (mA, 50..450)"
+	default 450
+	depends on MT3351_CHARGER
+	---help---
+		Rounded down to Garmin's steps 50, 88, 150, 225, 300, 450 mA.
+		GarminOS uses 450.  "chgma N" on /dev/power changes it at run time.
+
+config MT3351_BATGAUGE
+	bool "Charge-counting battery gauge"
+	default y
+	depends on MT3351_CHARGER
+	---help---
+		bat_pct from counted charge (measured charge current, estimated
+		discharge from backlight/GPS/audio) instead of the voltage alone;
+		anchored at "full" and at empty, learns the capacity, nudged
+		toward the IR-compensated voltage on battery.
+
+config MT3351_FWUPDATE
+	bool "Self-update of region 0x0e (/dev/fwupdate)"
+	default n
+	depends on MT3351_EMMC_WRITE
+	---help---
+		/dev/fwupdate takes an update file (header + region 0x0e image),
+		checks it completely in RAM (CRCs, HWID, the loader's structural
+		boot check) and only then writes eMMC sectors 13824..118775
+		(region 0x0e): sector 0 is invalidated first and written last,
+		every sector is read back.  Nothing outside that window and the
+		GARMIN volume can be written.  FWU_TEST writes the same image to
+		an unused part of the region instead (sectors 73824..).
+
+config MT3351_EMMC_WRITE
+	bool "Allow writes to the GARMIN volume (/dev/garmin) only"
+	default n
+	depends on MT3351_EMMC
+	---help---
+		Lets /dev/garmin (and so /mnt/garmin) be written, with single-block
+		CMD24 writes.  The lowest layer refuses CMD24 for any sector below
+		118784 (boot block, recovery loader, region 0x0e, METADATASIG);
+		/dev/mmcblk0 stays read-only.  Every written block is read back and
+		compared.
+
+config MT3351_USBDEV
+	bool "NuttX USB device driver (takes the MUSB over from the monitor)"
+	default n
+	select USBDEV
+	---help---
+		Mentor MUSB device controller driver (mt3351_usbdev.c, PIO, full
+		speed).  At boot it soft-disconnects the usbdebug monitor's
+		1209:0001 device and resets the controller; the NuttX class
+		driver (e.g. CDC/ACM) then connects and the host re-enumerates.
+		The monitor console (/dev/console via the monitor print routine)
+		is not registered in this mode; up_putc()/syslog output goes to
+		a RAM log (MT3351_USBDEV_LOGADDR) after the take-over.
+
+if MT3351_USBDEV
+
+config MT3351_USBDEV_FLATREGS
+	bool "Use the flat per-endpoint register window (+0x100)"
+	default n
+	---help---
+		Access endpoint CSRs through the MUSB 'flat' window at
+		+0x100 + 0x10*ep instead of INDEX + the indexed window at +0x10.
+		Not known to exist on the MT3351; leave off unless verified.
+
+config MT3351_USBDEV_DISCONNECT_MS
+	int "Minimum soft-disconnect time at take-over (ms)"
+	default 100
+
+config MT3351_USBDEV_ENUMWDT
+	bool "Restart if the host has not configured USB within 20 s"
+	default n
+	depends on MT3351_USBDEV
+	---help---
+		Bring-up aid: when the USB link is the only way in, a device that
+		never enumerates restarts into the boot monitor.  Leave it off for
+		standalone use: without a PC (charger, battery) it would restart
+		the unit every 20 s, and on battery a reset powers the unit off.
+
+config MT3351_USBDEV_LOGADDR
+	hex "Debug RAM log/event trace address (uncached, survives a WDT reset)"
+	default 0x11f00000
+	---help---
+		Layout: +0x00 magic 0x474f4c55 ('ULOG'), +0x04 text bytes ever
+		written, +0x08 text ring size, +0x0c events ever logged,
+		+0x20 event ring (512 x {u32 GPT2 time, u32 code<<24|data}),
+		+0x1100 text ring (up_putc/syslog output after the take-over).
+		0x11c00000-0x11ffffff is mapped non-cacheable by mt3351_mmu.c,
+		so the contents reach DRAM without a D-cache clean and can be
+		dumped through the monitor after a watchdog reset.
+
+config MT3351_USBDEV_LOGSIZE
+	int "Text ring size (bytes)"
+	default 65536
+
+endif # MT3351_USBDEV

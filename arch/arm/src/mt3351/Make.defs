@@ -1,0 +1,47 @@
+############################################################################
+# arch/arm/src/mt3351/Make.defs
+#
+# SPDX-License-Identifier: Apache-2.0
+#
+############################################################################
+
+include arm/Make.defs
+
+HEAD_ASRC  = arm_nommuhead.S
+
+CHIP_CSRCS  = mt3351_irq.c mt3351_timerisr.c mt3351_usbcon.c mt3351_fbdbg.c
+CHIP_CSRCS += mt3351_reset.c
+CHIP_CSRCS += mt3351_backlight.c
+CHIP_CSRCS += mt3351_power.c
+CHIP_CSRCS += mt3351_pcm.c
+ifeq ($(CONFIG_MT3351_GPS),y)
+CHIP_CSRCS += mt3351_gps.c
+endif
+ifeq ($(CONFIG_RTC),y)
+CHIP_CSRCS += mt3351_rtc.c
+endif
+
+ifeq ($(CONFIG_MT3351_DCACHE),y)
+CHIP_CSRCS += mt3351_mmu.c
+endif
+
+ifeq ($(CONFIG_MT3351_FB),y)
+CHIP_CSRCS += mt3351_fb.c
+endif
+
+ifeq ($(CONFIG_MT3351_TOUCH),y)
+CHIP_CSRCS += mt3351_touch.c
+endif
+
+CHIP_ASRCS += mt3351_earlyvec.S
+
+ifeq ($(CONFIG_MT3351_EMMC),y)
+CHIP_CSRCS += mt3351_emmc.c
+endif
+ifeq ($(CONFIG_MT3351_SDCARD),y)
+CHIP_CSRCS += mt3351_sdcard.c
+endif
+
+ifeq ($(CONFIG_MT3351_USBDEV),y)
+CHIP_CSRCS += mt3351_usbdev.c
+endif

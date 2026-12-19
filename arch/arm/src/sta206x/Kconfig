@@ -1,0 +1,142 @@
+#
+# For a description of the syntax of this configuration file,
+# see the file kconfig-language.txt in the NuttX tools repository.
+#
+
+comment "STA206x (nuvi 1390) options"
+
+config STA206X_TICK_HEARTBEAT
+	bool "Flash a square on the screen every 32 ticks"
+	default y
+
+config STA206X_WDOG
+	bool "Crash record + hang watchdog, restart from flash"
+	default n
+	depends on STA206X_FWUPDATE && BOARDCTL_RESET
+	---help---
+		A crash (assert/panic) or a hang (SP805 in interrupt mode routed
+		to FIQ, kicked by a kthread every second, fires after 8 s) saves
+		a record at 0x03d80000 and boots the installed region 0x0e image
+		from flash.  The next boot appends it to /mnt/garmin/crash.txt;
+		/dev/crash shows it.  Needs BOARD_CRASHDUMP_CUSTOM and
+		BOARD_RESET_ON_ASSERT=2 / BOARD_ASSERT_RESET_VALUE=10.
+		sta206x_crash.c.
+
+config STA206X_IDLE_WFI
+	bool "IDLE waits for an interrupt (ARM926 WFI) instead of spinning"
+	default y
+	select ARCH_IDLE_CUSTOM
+	---help---
+		Power saving: the core clock stops until the next interrupt
+		(1 kHz tick at the latest).  sta206x_idle.c.
+
+config STA206X_LCD_SLEEP
+	bool "Backlight off also powers the LCD controller down"
+	default n
+	depends on STA206X_PMIC
+	---help---
+		/dev/backlight "off" clears PL110 LCDPWR then LCDEN (refresh DMA
+		and panel signals stop), "on" restores them.  The commands
+		"lcdoff"/"lcdon" do this alone in any case (live tests).  Not
+		live-verified yet: default off.
+
+config STA206X_FB
+	bool "Framebuffer /dev/fb0 on the loader's PL110 buffer"
+	default n
+	depends on VIDEO_FB
+
+config STA206X_PMIC
+	bool "PMIC drivers: touch /dev/input0, /dev/backlight, /dev/power"
+	default n
+	select INPUT
+	select INPUT_TOUCHSCREEN
+
+config STA206X_DCACHE
+	bool "MMU flat map + D-cache"
+	default n
+
+config STA206X_MNAND
+	bool "Internal moviNAND (SDI0), read-only, /dev/garmin"
+	default n
+
+config STA206X_BC5
+	bool "CSR BC5 (Bluetooth + speaker codec) over BCSP on UART3"
+	default n
+
+config STA206X_GPS
+	bool "On-chip GPS coprocessor (/dev/gps, RCIF calls)"
+	default n
+	---help---
+		Boots Garmin's GPS coprocessor images A/B (cut from the user's
+		own firmware file by tools/extract_blobs.py --device 1390 into
+		blobs/nuvi1390/, never committed; the build fails if they are
+		missing) and exposes the
+		polled RCIF mailbox as GPSIOC_RPC.  Used by apps/examples/nuvigps.
+
+config STA206X_USBDEV
+	bool "NuttX USB device driver (takes the MUSB over from the monitor)"
+	default n
+	select USBDEV
+	---help---
+		Mentor MUSB device controller driver (sta206x_usbdev.c, ported
+		from the nuvi52's, PIO, full speed, fixed FIFOs).  At boot it
+		soft-disconnects the m5 monitor's 1209:0002 device; the class
+		driver connects and the host re-enumerates.  usbcon stays
+		registered but hands off: output goes to a RAM log.
+
+if STA206X_USBDEV
+
+config STA206X_USBDEV_FLATREGS
+	bool "Use the flat per-endpoint register window (+0x100)"
+	default n
+
+config STA206X_USBDEV_DISCONNECT_MS
+	int "Minimum soft-disconnect time at take-over (ms)"
+	default 100
+
+config STA206X_USBDEV_ONDEMAND
+	bool "Take the MUSB over only while a class driver is registered"
+	default n
+	---help---
+		The usbcon console (nuvimon protocol, 1209:0002) keeps the
+		controller at boot.  usbdev_register() takes it over (soft
+		disconnect, the host re-enumerates the class driver, e.g. the
+		USB drive mode's mass storage); usbdev_unregister() gives it
+		back to usbcon, which soft-connects again so the host
+		re-enumerates 1209:0002 and nuvimon works as before.
+
+config STA206X_USBDEV_ENUMWDT
+	bool "Restart if the host has not configured USB within 20 s"
+	default y
+	depends on !STA206X_USBDEV_ONDEMAND
+
+config STA206X_USBDEV_LOGADDR
+	hex "Debug RAM log/event trace address (uncached)"
+	default 0x03c80000
+
+config STA206X_USBDEV_LOGSIZE
+	int "Text ring size (bytes)"
+	default 65536
+
+endif # STA206X_USBDEV
+
+config STA206X_MNAND_WRITE
+	bool "Allow writes to the GARMIN volume (/dev/garmin only)"
+	default n
+	depends on STA206X_MNAND
+	---help---
+		The raw device /dev/mnand0 (loader and firmware regions) always
+		stays read-only.
+
+config STA206X_FWUPDATE
+	bool "Self-update of region 0x0e (/dev/fwupdate)"
+	default n
+	depends on STA206X_MNAND_WRITE
+	---help---
+		/dev/fwupdate takes an update file (header + region 0x0e image,
+		tools/mkupdate.py --device 1390), checks it completely in RAM (CRCs, HWID,
+		the loader's boot check) and only then writes moviNAND sectors
+		0x2600..0xa5ff (region 0x0e): sector 0 is made unbootable first and
+		written last, every sector is read back.  The file is buffered at
+		0x03800000 (4 MB above the heap: CONFIG_RAM_SIZE must end the heap
+		there); FWUIOC_LOADRAM takes a file the host put there via m5.

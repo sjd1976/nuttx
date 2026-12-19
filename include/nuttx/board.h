@@ -380,6 +380,14 @@ void board_timerhook(void);
 
 #ifdef CONFIG_USBMSC
 int board_usbmsc_initialize(int port);
+
+/* Called by the USB MSC class driver when the host ejects the medium
+ * (SCSI START STOP UNIT, LoEj = 1, Start = 0; CONFIG_USBMSC_REMOVABLE).
+ * Weak no-op default in drivers/usbdev/usbmsc_scsi.c.  Must not block:
+ * runs on the MSC worker thread.
+ */
+
+void board_usbmsc_eject(void);
 #endif
 
 #ifdef CONFIG_USBDEV_COMPOSITE

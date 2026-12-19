@@ -199,8 +199,18 @@ up_clean_dcache:
 	.type	up_clean_dcache_all, function
 
 up_clean_dcache_all:
+#ifdef CONFIG_ARCH_ARM1136J
+	/* ARMv6 (ARM1136): the ARM926 "test and clean" form is UNDEFINED here.
+	 * Use "clean entire data cache" + drain write buffer instead.
+	 */
+
+	mov		r0, #0
+	mcr		p15, 0, r0, c7, c10, 0		/* Clean entire D-cache */
+	mcr		p15, 0, r0, c7, c10, 4		/* Drain write buffer */
+#else
 	mrc		p15, 0, r15, c7, c10, 3
 	bne		up_clean_dcache_all
+#endif
 	bx		lr
 	.size	up_clean_dcache_all, . - up_clean_dcache_all
 
@@ -227,8 +237,16 @@ up_flush_dcache:
 	.type	up_flush_dcache_all, function
 
 up_flush_dcache_all:
+#ifdef CONFIG_ARCH_ARM1136J
+	/* ARMv6 (ARM1136): clean & invalidate entire D-cache + drain WB. */
+
+	mov		r0, #0
+	mcr		p15, 0, r0, c7, c14, 0		/* Clean & invalidate entire D-cache */
+	mcr		p15, 0, r0, c7, c10, 4		/* Drain write buffer */
+#else
 	mrc		p15, 0, r15, c7, c14, 3
 	bne		up_flush_dcache_all
+#endif
 	bx		lr
 	.size	up_flush_dcache_all, . - up_flush_dcache_all
 
