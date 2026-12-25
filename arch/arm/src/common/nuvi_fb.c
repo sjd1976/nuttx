@@ -1,13 +1,12 @@
 /****************************************************************************
- * arch/arm/src/sta206x/sta206x_fb.c
+ * arch/arm/src/common/nuvi_fb.c
  *
  * SPDX-License-Identifier: Apache-2.0
  *
- * Framebuffer for the nuvi1390 480x272 RGB565 panel.  The boot loader has
- * already configured the PL110 LCD controller with the upper panel base at
- * STA_FB_BASE (0x03f80800), stride 960 bytes; this driver just exposes that
- * memory as /dev/fb0.  The framebuffer RAM is mapped uncached (also with
- * CONFIG_STA206X_DCACHE), so CPU writes are visible immediately.
+ * Framebuffer of the nuvi 52 and the nuvi 1390 (480x272 RGB565, stride 960
+ * bytes).  The boot loader has already configured the LCD controller; this
+ * driver just exposes that memory as /dev/fb0.  It is mapped uncached, so
+ * CPU writes are visible immediately.  Addresses: NUVI_FB_* in chip.h.
  ****************************************************************************/
 
 #include <nuttx/config.h>
@@ -25,13 +24,10 @@
 #define FB_STRIDE  (FB_XRES * 2)
 #define FB_LEN     (FB_STRIDE * FB_YRES)
 
-#define LCD_L0_ADDR  STA_LCD_UPBASE       /* PL110 upper panel base */
-#define FB_DEFAULT   STA_FB_BASE          /* as left by the loader */
+static uintptr_t g_fbmem = NUVI_FB_DEFAULT;
 
-static uintptr_t g_fbmem = FB_DEFAULT;
-
-static int sta206x_getvideoinfo(FAR struct fb_vtable_s *vtable,
-                               FAR struct fb_videoinfo_s *vinfo)
+static int nuvi_getvideoinfo(FAR struct fb_vtable_s *vtable,
+                             FAR struct fb_videoinfo_s *vinfo)
 {
   memset(vinfo, 0, sizeof(*vinfo));
   vinfo->fmt     = FB_FMT_RGB16_565;
@@ -41,8 +37,8 @@ static int sta206x_getvideoinfo(FAR struct fb_vtable_s *vtable,
   return OK;
 }
 
-static int sta206x_getplaneinfo(FAR struct fb_vtable_s *vtable, int planeno,
-                               FAR struct fb_planeinfo_s *pinfo)
+static int nuvi_getplaneinfo(FAR struct fb_vtable_s *vtable, int planeno,
+                             FAR struct fb_planeinfo_s *pinfo)
 {
   if (planeno != 0)
     {
@@ -62,24 +58,24 @@ static int sta206x_getplaneinfo(FAR struct fb_vtable_s *vtable, int planeno,
 
 static struct fb_vtable_s g_fbvtable =
 {
-  .getvideoinfo = sta206x_getvideoinfo,
-  .getplaneinfo = sta206x_getplaneinfo,
+  .getvideoinfo = nuvi_getvideoinfo,
+  .getplaneinfo = nuvi_getplaneinfo,
 };
 
 int up_fbinitialize(int display)
 {
-  uint32_t a = getreg32(LCD_L0_ADDR);
+  uint32_t a = getreg32(NUVI_FB_ADDRREG);
 
   if (display != 0)
     {
       return -EINVAL;
     }
 
-  /* Use whatever layer 0 address the controller has, if it is plausible
+  /* Use whatever framebuffer address the controller has, if it is plausible
    * (in DRAM and above the NuttX heap); otherwise the known default.
    */
 
-  if (a >= 0x03e00000 && a + FB_LEN <= 0x04000000)
+  if (a >= NUVI_FB_RAMFIRST && a + FB_LEN <= NUVI_FB_RAMEND)
     {
       g_fbmem = a;
     }

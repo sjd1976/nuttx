@@ -8,7 +8,7 @@
  * Crash: an assert/panic (BOARD_RESET_ON_ASSERT=2, so also asserts in
  * application threads) prints its dump to the console ring as usual;
  * board_crashdump() then copies the tail of that ring into a crash record at
- * STA_CRASH_BASE (uncached RAM that survives the restart), and the reset
+ * STA_CRASH_BASE (common/nuvi_crash.c), and the reset
  * path (board_reset(10) -> sta206x_panic_boot) boots the installed region
  * 0x0e image from flash like "reboot 9" - polled, without locks.  If that
  * fails it falls back to the warm restart into m5.
@@ -50,34 +50,15 @@
 
 #include "arm_internal.h"
 #include "chip.h"
+#include "nuvi_crash.h"
 
 /****************************************************************************
  * Pre-processor Definitions
  ****************************************************************************/
 
-#define CRASH_MAGIC     0x48535243u              /* "CRSH" */
-#define CRASH_LOGGED    0x00000001u              /* already in crash.txt */
-#define CRASH_FILE      "/mnt/garmin/crash.txt"
-
 #define WDOG_SECS       8
 #define WDOG_HZ         32768u
 #define WDOG_PRIO       250
-
-struct crash_hdr_s
-{
-  uint32_t magic;
-  uint32_t len;                                  /* text bytes */
-  uint32_t crc;                                  /* of text */
-  uint32_t seq;
-  uint32_t flags;
-  uint32_t uptime_s;                             /* at the crash */
-  uint32_t resv[2];
-};
-
-#define CRASH_HDR       ((volatile struct crash_hdr_s *)STA_CRASH_BASE)
-#define CRASH_TEXT      ((char *)(STA_CRASH_BASE + sizeof(struct crash_hdr_s)))
-#define CRASH_TEXTMAX   (STA_CRASH_SIZE - sizeof(struct crash_hdr_s) - 1)
-#define CRASH_HEADMAX   512
 
 /****************************************************************************
  * Private Data
@@ -87,68 +68,6 @@ static int g_wdt_line = -1;
 static volatile bool g_wdt_on;
 static volatile bool g_wdt_hold;
 uint32_t g_fiq_stack[512] aligned_data(8) used_data;  /* FIQ handler stack */
-static bool g_recorded;                          /* crash text saved */
-
-/****************************************************************************
- * Crash record
- ****************************************************************************/
-
-static uint32_t crc32_buf(const char *p, size_t n)
-{
-  uint32_t c = 0xffffffffu;
-
-  while (n--)
-    {
-      c ^= (uint8_t)*p++;
-      for (int k = 0; k < 8; k++)
-        {
-          c = (c >> 1) ^ (0xedb88320u & (0u - (c & 1)));
-        }
-    }
-
-  return ~c;
-}
-
-static bool crash_valid(void)
-{
-  volatile struct crash_hdr_s *h = CRASH_HDR;
-
-  return h->magic == CRASH_MAGIC && h->len <= CRASH_TEXTMAX &&
-         h->crc == crc32_buf(CRASH_TEXT, h->len);
-}
-
-/* Save head + the tail of the console ring (which already holds the
- * assert dump).  Callable from panic and FIQ context.
- */
-
-void sta206x_crash_record(const char *head)
-{
-  volatile struct crash_hdr_s *h = CRASH_HDR;
-  uint32_t seq = crash_valid() ? h->seq + 1 : 1;
-  size_t n = strnlen(head, CRASH_HEADMAX);
-  size_t t;
-
-  if (g_recorded)
-    {
-      return;                                    /* keep the first one */
-    }
-
-  g_recorded = true;
-  h->magic = 0;
-  memcpy(CRASH_TEXT, head, n);
-  memcpy(CRASH_TEXT + n, "\n--- console before it ---\n", 27);
-  n += 27;
-  t = sta206x_log_tail(CRASH_TEXT + n, CRASH_TEXTMAX - n);
-  n += t;
-  CRASH_TEXT[n] = '\0';
-
-  h->len      = n;
-  h->crc      = crc32_buf(CRASH_TEXT, n);
-  h->seq      = seq;
-  h->flags    = 0;
-  h->uptime_s = (uint32_t)(TICK2MSEC(clock_systime_ticks()) / 1000);
-  h->magic    = CRASH_MAGIC;
-}
 
 static void hex32(char *d, uint32_t v)
 {
@@ -157,33 +76,6 @@ static void hex32(char *d, uint32_t v)
       d[i] = "0123456789abcdef"[(v >> (28 - 4 * i)) & 15];
     }
 }
-
-#ifdef CONFIG_BOARD_CRASHDUMP_CUSTOM
-void board_crashdump(uintptr_t sp, FAR struct tcb_s *tcb,
-                     FAR const char *filename, int lineno,
-                     FAR const char *msg, FAR void *regs)
-{
-  char head[CRASH_HEADMAX];
-  FAR uint32_t *r = regs;
-
-  sta206x_wdog_disable();
-  snprintf(head, sizeof(head),
-           "crash: %s at %s:%d, task '%s' (pid %d), pc %08lx lr %08lx "
-           "sp %08lx cpsr %08lx",
-           msg ? msg : "assert", filename ? filename : "?", lineno,
-#if CONFIG_TASK_NAME_SIZE > 0
-           tcb ? tcb->name : "?",
-#else
-           "?",
-#endif
-           tcb ? tcb->pid : -1,
-           r ? (unsigned long)r[REG_PC] : 0ul,
-           r ? (unsigned long)r[REG_LR] : 0ul,
-           r ? (unsigned long)r[REG_SP] : (unsigned long)sp,
-           r ? (unsigned long)r[REG_CPSR] : 0ul);
-  sta206x_crash_record(head);
-}
-#endif
 
 /****************************************************************************
  * Flash boot from panic / FIQ context
@@ -232,6 +124,16 @@ void sta206x_wdog_disable(void)
   g_wdt_on = false;
   wdt_write(STA_WDT_CTRL, 0);
   wdt_write(STA_WDT_INTCLR, 0);
+}
+
+void nuvi_crash_prepare(void)
+{
+  sta206x_wdog_disable();
+}
+
+void nuvi_crash_restart(void)
+{
+  sta206x_panic_boot();
 }
 
 static void wdt_kick(void)
@@ -291,7 +193,7 @@ void sta206x_wdog_fiq(uint32_t pc, uint32_t spsr)
   buf[n] = '\0';
   up_puts("\n");
   up_puts(buf);
-  sta206x_crash_record(buf);
+  nuvi_crash_record(buf);
   sta206x_panic_boot();
 }
 
@@ -459,135 +361,10 @@ static int wdog_start(void)
   return OK;
 }
 
-/****************************************************************************
- * /dev/crash
- ****************************************************************************/
-
-static ssize_t crash_read(FAR struct file *filep, FAR char *buf, size_t len)
-{
-  volatile struct crash_hdr_s *h = CRASH_HDR;
-  off_t pos = filep->f_pos;
-  char line[96];
-  size_t hl;
-  size_t n;
-
-  if (!crash_valid())
-    {
-      static const char none[] = "no crash recorded\n";
-      if (pos >= (off_t)sizeof(none) - 1)
-        {
-          return 0;
-        }
-
-      n = MIN(len, sizeof(none) - 1 - pos);
-      memcpy(buf, none + pos, n);
-      filep->f_pos += n;
-      return n;
-    }
-
-  hl = snprintf(line, sizeof(line), "crash #%lu, %lu s after boot:\n",
-                (unsigned long)h->seq, (unsigned long)h->uptime_s);
-  if (pos < (off_t)hl)
-    {
-      n = MIN(len, hl - pos);
-      memcpy(buf, line + pos, n);
-      filep->f_pos += n;
-      return n;
-    }
-
-  pos -= hl;
-  if (pos >= (off_t)h->len)
-    {
-      return 0;
-    }
-
-  n = MIN(len, h->len - pos);
-  memcpy(buf, CRASH_TEXT + pos, n);
-  filep->f_pos += n;
-  return n;
-}
-
-static void taskhang(void)
-{
-  for (; ; )
-    {
-    }
-}
-
-static ssize_t crash_write(FAR struct file *filep, FAR const char *buf,
-                           size_t len)
-{
-  if (len >= 5 && strncmp(buf, "clear", 5) == 0)
-    {
-      CRASH_HDR->magic = 0;
-      return len;
-    }
-
-  if (len >= 6 && strncmp(buf, "assert", 6) == 0)
-    {
-      PANIC();                                   /* test: crash */
-    }
-
-  if (len >= 8 && strncmp(buf, "taskhang", 8) == 0)
-    {
-      /* test: a thread above the kicker spins with IRQs on */
-
-      struct sched_param sp;
-      sp.sched_priority = 255;
-      nxsched_set_param(0, &sp);
-      taskhang();
-    }
-
-  if (len >= 4 && strncmp(buf, "hang", 4) == 0)
-    {
-      up_irq_save();                             /* test: IRQ-off hang */
-      taskhang();
-    }
-
-  return -EINVAL;
-}
-
-static const struct file_operations g_crash_fops =
-{
-  .read  = crash_read,
-  .write = crash_write,
-};
-
 /* Board late init, after /mnt/garmin is mounted. */
 
 int sta206x_crash_initialize(void)
 {
-  volatile struct crash_hdr_s *h = CRASH_HDR;
-
-  if (crash_valid() && !(h->flags & CRASH_LOGGED))
-    {
-      int fd = open(CRASH_FILE, O_WRONLY | O_CREAT | O_APPEND, 0666);
-
-      syslog(LOG_WARNING, "crash #%lu found from the previous run "
-             "(see /dev/crash)\n", (unsigned long)h->seq);
-      if (fd >= 0)
-        {
-          char line[128];
-          struct timespec ts;
-          int n;
-
-          clock_gettime(CLOCK_REALTIME, &ts);
-          n = snprintf(line, sizeof(line),
-                       "\n=== crash #%lu, %lu s after boot; logged at "
-                       "boot, clock %lld%s ===\n",
-                       (unsigned long)h->seq, (unsigned long)h->uptime_s,
-                       (long long)ts.tv_sec,
-                       ts.tv_sec < 1577836800 ? " (not set)" : " (unix)");
-          write(fd, line, n);
-          write(fd, CRASH_TEXT, h->len);
-          write(fd, "\n", 1);
-          fsync(fd);
-          close(fd);
-          h->flags |= CRASH_LOGGED;
-          h->crc = crc32_buf(CRASH_TEXT, h->len);  /* text unchanged */
-        }
-    }
-
-  register_driver("/dev/crash", &g_crash_fops, 0666, NULL);
+  nuvi_crash_initialize();
   return wdog_start();
 }

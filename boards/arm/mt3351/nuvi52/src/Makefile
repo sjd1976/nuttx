@@ -13,4 +13,8 @@ ifeq ($(CONFIG_USBDEV_COMPOSITE),y)
 CSRCS += nuvi52_composite.c
 endif
 
+ifeq ($(CONFIG_NUVI52_USBNET),y)
+CSRCS += nuvi52_usbnet.c
+endif
+
 include $(TOPDIR)/boards/Board.mk

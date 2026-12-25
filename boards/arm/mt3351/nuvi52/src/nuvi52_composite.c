@@ -33,6 +33,7 @@
 #include <nuttx/usb/composite.h>
 
 #include "chip.h"
+#include "nuvi52_usbnet.h"
 
 #if defined(CONFIG_USBDEV_COMPOSITE) && defined(CONFIG_USBMSC_COMPOSITE)
 
@@ -99,7 +100,8 @@ int board_usbmsc_initialize(int port)
 
 FAR void *board_composite_connect(int port, int configid)
 {
-  struct composite_devdesc_s dev[2];
+  struct composite_devdesc_s dev[3];
+  int ndev = 2;
   int ifnobase = 0;
   int strbase  = COMPOSITE_NSTRIDS;
   FAR void *h;
@@ -131,7 +133,16 @@ FAR void *board_composite_connect(int port, int configid)
   dev[1].devinfo.epno[USBMSC_EP_BULKIN_IDX]  = 4;
   dev[1].devinfo.epno[USBMSC_EP_BULKOUT_IDX] = 4;
 
-  h = composite_initialize(composite_getdevdescs(), dev, 2);
+#ifdef CONFIG_NUVI52_USBNET
+  /* Network link to an ESP32 host */
+
+  nuvi52_usbnet_devdesc(&dev[2]);
+  dev[2].devinfo.ifnobase = ifnobase + dev[1].devinfo.ninterfaces;
+  dev[2].devinfo.strbase  = strbase + dev[1].devinfo.nstrings;
+  ndev = 3;
+#endif
+
+  h = composite_initialize(composite_getdevdescs(), dev, ndev);
   mt3351_fbdbg(18, h != NULL ? 0x07e0 : 0xf800);
   return h;
 }

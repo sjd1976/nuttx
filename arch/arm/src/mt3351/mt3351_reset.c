@@ -25,6 +25,9 @@ void up_systemreset(void)
 {
   up_irq_save();
 
+#ifdef CONFIG_MT3351_CRASHLOG
+  mt3351_crash_clean();
+#endif
 
 #ifdef CONFIG_MT3351_DCACHE
   mt3351_dcache_clean_all();

@@ -12,11 +12,11 @@
  *   ioctl    GPSIOC_POWER  0 = off, 1 = on (100 ms reset pulse first)
  *            GPSIOC_BAUD   0 = 38400, 1 = 115200 (GarminOS divisors for the
  *                          58.5 MHz UART clock), flushes the RX ring
- *            GPSIOC_STATS  -> struct gps_uart_stats_s (bytes, overruns)
+ *            GPSIOC_STATS  -> struct gps_uart_stats_s; shown by "gps"
  *
  * The protocol (DSP download, clock handshake, epochs) lives in user space
- * (apps/examples/nuvigps).  The RX FIFO is drained from the 1 kHz tick
- * (mt3351_gps_poll): 115200 baud = 11.5 bytes per tick, FIFO 16 bytes.
+ * (apps/examples/nuvigps).  The 16-byte RX FIFO is drained by the UART
+ * interrupt, with the 1 kHz tick (mt3351_gps_poll) as a safety net.
  ****************************************************************************/
 
 #include <nuttx/config.h>
@@ -54,6 +54,9 @@
 #define UA_SCOUNT   (UA + 0x28)
 #define UA_SPOINT   (UA + 0x2c)
 
+#define IER_RX      0x01                         /* data or RX timeout */
+#define FCR_ON      0x47                         /* FIFO on + cleared, RX IRQ at 4 bytes */
+
 #define LSR_DR      0x01
 #define LSR_OE      0x02
 #define LSR_THRE    0x20
@@ -76,6 +79,7 @@ struct gps_uart_stats_s
   uint32_t rxbytes;
   uint32_t overruns;          /* UART FIFO overruns seen in LSR */
   uint32_t dropped;           /* ring full */
+  uint32_t irqs;              /* UART interrupts taken, 0 = tick only */
 };
 
 #define RING_SIZE   16384                        /* power of 2 */
@@ -89,22 +93,29 @@ static sem_t g_rxsem = SEM_INITIALIZER(0);
 static mutex_t g_lock = NXMUTEX_INITIALIZER;
 static struct gps_uart_stats_s g_stats;
 
-/* Called from the 1 kHz tick interrupt */
+/* RX is drained by the UART's own interrupt and, as a safety net, by the
+ * 1 kHz tick.  At 115200 baud ~11.5 bytes arrive per ms and the FIFO holds
+ * 16: with the tick alone it overflows when a tick is ~0.4 ms late; with an
+ * interrupt at 4 bytes there is ~1 ms.  Interrupts do not nest here, so both
+ * callers can share the ring head without a lock.
+ */
 
-void mt3351_gps_poll(void)
+static bool gps_drain(void)
 {
   uint32_t lsr;
+  bool any = false;
   bool got = false;
 
   if (!g_active)
     {
-      return;
+      return false;
     }
 
   while ((lsr = getreg32(UA_LSR)) & LSR_DR)
     {
       uint8_t c = (uint8_t)getreg32(UA_RBR);
 
+      any = true;
       if (lsr & LSR_OE)
         {
           g_stats.overruns++;
@@ -128,6 +139,41 @@ void mt3351_gps_poll(void)
       g_waiting = false;
       nxsem_post(&g_rxsem);
     }
+
+  return any;
+}
+
+/* Called from the 1 kHz tick interrupt */
+
+void mt3351_gps_poll(void)
+{
+  gps_drain();
+}
+
+/* An interrupt line that stays active with nothing to read would stop the
+ * whole system, so give up after IRQ_EMPTY_MAX in a row; the tick goes on.
+ */
+
+#define IRQ_EMPTY_MAX  64
+
+static int gps_interrupt(int irq, FAR void *context, FAR void *arg)
+{
+  static int empty;
+
+  g_stats.irqs++;
+  if (gps_drain())
+    {
+      empty = 0;
+    }
+  else if (++empty >= IRQ_EMPTY_MAX)
+    {
+      putreg32(0, UA_IER);
+      up_disable_irq(MT3351_IRQ_UART1);
+      empty = 0;
+      g_stats.irqs = 0;
+    }
+
+  return OK;
 }
 
 static void gps_baud(int fast)
@@ -166,9 +212,11 @@ static void gps_baud(int fast)
 
   putreg32(0x03, UA_LCR);
   putreg32(0, UA_IER);
-  putreg32(0x07, UA_FCR);                         /* FIFO on, both cleared */
+  putreg32(FCR_ON, UA_FCR);
   g_tail = g_head;
   g_active = true;
+  putreg32(IER_RX, UA_IER);
+  up_enable_irq(MT3351_IRQ_UART1);
   leave_critical_section(flags);
 }
 
@@ -191,6 +239,7 @@ static void gps_power(int on)
     }
   else
     {
+      up_disable_irq(MT3351_IRQ_UART1);
       modifyreg32(GPIO_DOUT1, GPS_EN, 0);
       g_active = false;
     }
@@ -290,6 +339,7 @@ static const struct file_operations g_gps_fops =
 
 int mt3351_gps_initialize(void)
 {
+  irq_attach(MT3351_IRQ_UART1, gps_interrupt, NULL);
   return register_driver("/dev/gps0", &g_gps_fops, 0666, NULL);
 }
 

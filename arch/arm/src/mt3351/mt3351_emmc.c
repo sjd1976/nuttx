@@ -47,6 +47,7 @@
 #ifdef CONFIG_MT3351_FWUPDATE
 #  include <stdio.h>
 #  include <arch/board/board.h>
+#  include "nuvi_fwupdate.h"
 #endif
 
 #define MSDC        0x8002e000
@@ -155,13 +156,13 @@ static mutex_t g_lock = NXMUTEX_INITIALIZER;
 #ifdef CONFIG_MT3351_FWUPDATE
 /* Region 0x0e (System Software) on the eMMC: 13824..118775.  118776 is
  * METADATASIG and everything below 13824 is boot block / recovery loader:
- * never written.  The window is only open while fwu_install() holds
- * g_lock.
+ * never written.  The window is only open while the updater holds g_lock
+ * (fwu_begin .. fwu_end).
  */
 
 #  define REGION_FIRST   13824u
 #  define REGION_END     118776u
-#  define FWU_TEST_FIRST 73824u          /* unused part of region 0x0e */
+#  define FWU_TEST_FIRST 96000u          /* unused part of region 0x0e */
 
 static bool g_fwu_window;
 #endif
@@ -768,47 +769,6 @@ static const struct block_operations g_emmc_bops =
 #define FWU_BUFSIZE    0x00900000u                   /* .. 0x11afffff */
 #define FWU_IMAGE_BASE 0x10032000u                   /* load address */
 
-struct fwu_s
-{
-  uint32_t len;                      /* bytes buffered */
-  bool     checked;                  /* buffer validated */
-  bool     busy;                     /* install running */
-  bool     touched;                  /* sector 0 of the target invalidated */
-  uint32_t plen;                     /* payload (image) bytes */
-  uint32_t pcrc;
-  char     version[32];
-  FAR const char *state;
-  uint32_t done;
-  uint32_t total;
-  uint32_t written;
-  uint32_t skipped;
-  uint32_t fail_sector;
-  int      err;
-};
-
-static struct fwu_s g_fwu =
-{
-  .state = "empty"
-};
-
-static uint32_t g_fwu_sbuf[128];
-static uint32_t g_fwu_vbuf[128];
-
-static uint32_t fwu_crc32(uint32_t c, FAR const uint8_t *p, size_t n)
-{
-  c = ~c;
-  while (n-- > 0)
-    {
-      c ^= *p++;
-      for (int k = 0; k < 8; k++)
-        {
-          c = (c >> 1) ^ (0xedb88320u & (0u - (c & 1)));
-        }
-    }
-
-  return ~c;
-}
-
 static uint32_t fwu_u32(FAR const uint8_t *p)
 {
   return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24;
@@ -819,421 +779,67 @@ static uint16_t fwu_u16(FAR const uint8_t *p)
   return p[0] | p[1] << 8;
 }
 
-static int fwu_bad(FAR const char *why)
+/* The loader's boot check (same as tools/nuvi52/flash_52.py's pre-flight). */
+
+static FAR const char *fwu_image_check(FAR const uint8_t *p, uint32_t plen)
 {
-  g_fwu.state = why;
-  g_fwu.checked = false;
-  return -EINVAL;
-}
+  uint32_t p4 = fwu_u32(p + 4) - FWU_IMAGE_BASE;
+  uint32_t l  = fwu_u32(p + 0x10);
+  uint32_t p8 = fwu_u32(p + 8) - FWU_IMAGE_BASE;
 
-/* Everything is checked before a single sector is written. */
-
-static int fwu_check(void)
-{
-  FAR const uint8_t *b = FWU_BUF;
-  FAR const uint8_t *p = FWU_BUF + sizeof(struct nvu_header_s);
-  struct nvu_header_s h;
-  uint32_t plen;
-  uint32_t p4;
-  uint32_t p8;
-  uint32_t l;
-
-  g_fwu.checked = false;
-  if (g_fwu.len < sizeof(h))
-    {
-      return fwu_bad("bad: too short");
-    }
-
-  memcpy(&h, b, sizeof(h));
-  if (memcmp(h.magic, NVU_MAGIC, 8) != 0)
-    {
-      return fwu_bad("bad: not an update file");
-    }
-
-  if (h.header_size != sizeof(h) ||
-      fwu_crc32(0, b, offsetof(struct nvu_header_s, header_crc)) !=
-      h.header_crc)
-    {
-      return fwu_bad("bad: header damaged");
-    }
-
-  if (h.hwid != NVU_HWID)
-    {
-      return fwu_bad("bad: for another device (HWID)");
-    }
-
-  plen = h.payload_size;
-  if (plen != g_fwu.len - sizeof(h))
-    {
-      return fwu_bad("bad: incomplete file");
-    }
-
-  if (plen < 0x100 || (plen & 1) != 0 ||
-      FWU_TEST_FIRST + (plen + 511) / 512 > REGION_END)
-    {
-      return fwu_bad("bad: image size");
-    }
-
-  if (fwu_crc32(0, p, plen) != h.payload_crc)
-    {
-      return fwu_bad("bad: image CRC");
-    }
-
-  /* The loader's boot check (same as tools/flash_region.py preflight). */
-
-  p4 = fwu_u32(p + 4) - FWU_IMAGE_BASE;
-  l  = fwu_u32(p + 0x10);
-  p8 = fwu_u32(p + 8) - FWU_IMAGE_BASE;
   if (p4 >= plen - 1 || fwu_u16(p + p4) != 0xa55a ||
       l == 0 || l > plen - 4 || fwu_u32(p + l) != 0x444e454c ||
       p8 >= l || fwu_u16(p + p8) != 0x064d)
     {
-      return fwu_bad("bad: not a bootable nuvi 52 image");
+      return "bad: not a bootable nuvi 52 image";
     }
 
-  memcpy(g_fwu.version, h.version, sizeof(g_fwu.version));
-  g_fwu.version[sizeof(g_fwu.version) - 1] = '\0';
-  for (FAR char *c = g_fwu.version; *c != '\0'; c++)
-    {
-      if (*c < 0x20 || *c > 0x7e)
-        {
-          *c = '?';
-        }
-    }
-
-  g_fwu.plen = plen;
-  g_fwu.pcrc = h.payload_crc;
-  g_fwu.checked = true;
-  g_fwu.state = "ready";
-  return OK;
+  return NULL;
 }
 
-/* Sector i of the new image, padded with 0xff (= erased). */
-
-static void fwu_sector(uint32_t i, FAR uint32_t *dst)
-{
-  FAR const uint8_t *p = FWU_BUF + sizeof(struct nvu_header_s);
-  uint32_t off = i * 512;
-  uint32_t n = g_fwu.plen - off < 512 ? g_fwu.plen - off : 512;
-
-  memset(dst, 0xff, 512);
-  memcpy(dst, p + off, n);
-}
-
-static int fwu_read(uint32_t sector, FAR uint32_t *buf)
-{
-  int ret = -EIO;
-
-  for (int tries = 0; tries < 3 && ret < 0; tries++)
-    {
-      ret = emmc_read_block(sector, buf);
-    }
-
-  return ret;
-}
-
-/* Write one sector and read it back; two attempts. */
-
-static int fwu_write_verify(uint32_t sector, FAR const uint32_t *buf)
-{
-  int ret = -EIO;
-
-  for (int tries = 0; tries < 2; tries++)
-    {
-      ret = emmc_write_block(sector, buf);
-      if (ret == OK)
-        {
-          ret = fwu_read(sector, g_fwu_vbuf);
-        }
-
-      if (ret == OK && memcmp(buf, g_fwu_vbuf, 512) != 0)
-        {
-          ret = -EIO;
-        }
-
-      if (ret == OK)
-        {
-          break;
-        }
-    }
-
-  return ret;
-}
-
-static int fwu_fail(uint32_t sector, int err, FAR const char *state)
-{
-  g_fwu.fail_sector = sector;
-  g_fwu.err = err;
-  g_fwu.state = state;
-  return err;
-}
-
-/* FWU_REAL: invalidate sector 0 of region 0x0e (the loader then refuses to
- * boot it and stays in its USB recovery mode), write sectors 1..n-1, write
- * sector 0 last, read everything back.  Sectors that already hold the
- * right data are not rewritten.  FWU_TEST: the same at FWU_TEST_FIRST,
- * only if that area is erased or already holds this image.
+/* An erased sector 0: the loader refuses it and stays in its USB recovery
+ * mode.
  */
 
-static int fwu_install(int mode)
+static void fwu_sector0_invalid(FAR uint32_t *dst)
 {
-  uint32_t first = mode == FWU_TEST ? FWU_TEST_FIRST : REGION_FIRST;
-  uint32_t n;
-  int ret;
+  memset(dst, 0xff, 512);
+}
 
-  if (!g_fwu.checked)
+static int fwu_begin(void)
+{
+  int ret = nxmutex_lock(&g_lock);
+
+  if (ret == OK)
     {
-      return -EINVAL;
+      g_fwu_window = true;
     }
 
-  n = (g_fwu.plen + 511) / 512;
-  if (first + n > REGION_END || first < REGION_FIRST)
-    {
-      return -EFBIG;
-    }
-
-  ret = nxmutex_lock(&g_lock);
-  if (ret < 0)
-    {
-      return ret;
-    }
-
-  g_fwu.done = 0;
-  g_fwu.total = 2 * n;
-  g_fwu.written = 0;
-  g_fwu.skipped = 0;
-  g_fwu.fail_sector = 0;
-  g_fwu.err = 0;
-  g_fwu.touched = false;
-  g_fwu_window = true;
-
-  if (mode == FWU_TEST)
-    {
-      g_fwu.state = "checking test area";
-      for (uint32_t i = 0; i < n; i++)
-        {
-          bool erased = true;
-
-          ret = fwu_read(first + i, g_fwu_vbuf);
-          if (ret < 0)
-            {
-              fwu_fail(first + i, ret, "FAILED: read");
-              goto out;
-            }
-
-          for (int k = 0; k < 128; k++)
-            {
-              erased &= g_fwu_vbuf[k] == 0xffffffffu;
-            }
-
-          fwu_sector(i, g_fwu_sbuf);
-          if (!erased && memcmp(g_fwu_sbuf, g_fwu_vbuf, 512) != 0)
-            {
-              ret = fwu_fail(first + i, -EEXIST,
-                             "FAILED: test area not empty");
-              goto out;
-            }
-        }
-    }
-
-  /* 1. Invalidate sector 0 (unless it already is). */
-
-  g_fwu.state = "writing";
-  ret = fwu_read(first, g_fwu_vbuf);
-  if (ret < 0)
-    {
-      fwu_fail(first, ret, "FAILED: read");
-      goto out;
-    }
-
-  fwu_sector(0, g_fwu_sbuf);
-  if (memcmp(g_fwu_sbuf, g_fwu_vbuf, 512) != 0)
-    {
-      memset(g_fwu_sbuf, 0xff, 512);
-      g_fwu.touched = true;
-      ret = fwu_write_verify(first, g_fwu_sbuf);
-      if (ret < 0)
-        {
-          fwu_fail(first, ret, "FAILED: write");
-          goto out;
-        }
-    }
-
-  /* 2. Sectors 1..n-1. */
-
-  for (uint32_t i = 1; i < n; i++)
-    {
-      fwu_sector(i, g_fwu_sbuf);
-      ret = fwu_read(first + i, g_fwu_vbuf);
-      if (ret == OK && memcmp(g_fwu_sbuf, g_fwu_vbuf, 512) == 0)
-        {
-          g_fwu.skipped++;
-        }
-      else
-        {
-          g_fwu.touched = true;
-          ret = fwu_write_verify(first + i, g_fwu_sbuf);
-          if (ret < 0)
-            {
-              fwu_fail(first + i, ret, "FAILED: write");
-              goto out;
-            }
-
-          g_fwu.written++;
-        }
-
-      g_fwu.done++;
-    }
-
-  /* 3. Sector 0 last. */
-
-  fwu_sector(0, g_fwu_sbuf);
-  ret = fwu_read(first, g_fwu_vbuf);
-  if (ret == OK && memcmp(g_fwu_sbuf, g_fwu_vbuf, 512) == 0)
-    {
-      g_fwu.skipped++;
-    }
-  else
-    {
-      ret = fwu_write_verify(first, g_fwu_sbuf);
-      if (ret < 0)
-        {
-          fwu_fail(first, ret, "FAILED: write of sector 0");
-          goto out;
-        }
-
-      g_fwu.written++;
-    }
-
-  g_fwu.done++;
-
-  /* 4. Read the whole image back. */
-
-  g_fwu.state = "verifying";
-  for (uint32_t i = 0; i < n; i++)
-    {
-      fwu_sector(i, g_fwu_sbuf);
-      ret = fwu_read(first + i, g_fwu_vbuf);
-      if (ret == OK && memcmp(g_fwu_sbuf, g_fwu_vbuf, 512) != 0)
-        {
-          ret = -EIO;
-        }
-
-      if (ret < 0)
-        {
-          fwu_fail(first + i, ret, "FAILED: verify");
-          goto out;
-        }
-
-      g_fwu.done++;
-    }
-
-  g_fwu.touched = false;
-  g_fwu.state = "done";
-
-out:
-  g_fwu_window = false;
-  nxmutex_unlock(&g_lock);
-  syslog(ret < 0 ? LOG_ERR : LOG_INFO,
-         "fwupdate: %s %s: %s, %lu written, %lu unchanged (%d)\n",
-         mode == FWU_TEST ? "test" : "install", g_fwu.version, g_fwu.state,
-         (unsigned long)g_fwu.written, (unsigned long)g_fwu.skipped, ret);
   return ret;
 }
 
-static ssize_t fwu_dev_read(FAR struct file *filep, FAR char *buf,
-                            size_t len)
+static void fwu_end(void)
 {
-  char line[200];
-  int n;
-
-  if (filep->f_pos != 0)
-    {
-      return 0;
-    }
-
-  n = snprintf(line, sizeof(line),
-               "state=%s len=%lu version=%s done=%lu total=%lu written=%lu "
-               "unchanged=%lu err=%d sector=%lu bootable=%d\n",
-               g_fwu.state, (unsigned long)g_fwu.len,
-               g_fwu.checked ? g_fwu.version : "-",
-               (unsigned long)g_fwu.done, (unsigned long)g_fwu.total,
-               (unsigned long)g_fwu.written, (unsigned long)g_fwu.skipped,
-               g_fwu.err, (unsigned long)g_fwu.fail_sector,
-               !g_fwu.touched);
-  if ((size_t)n > len)
-    {
-      n = len;
-    }
-
-  memcpy(buf, line, n);
-  filep->f_pos = n;
-  return n;
+  g_fwu_window = false;
+  nxmutex_unlock(&g_lock);
 }
 
-static ssize_t fwu_dev_write(FAR struct file *filep, FAR const char *buf,
-                             size_t len)
+static const struct nuvi_fwu_ops_s g_fwu_ops =
 {
-  if (g_fwu.busy)
-    {
-      return -EBUSY;
-    }
-
-  if (len > FWU_BUFSIZE - g_fwu.len)
-    {
-      g_fwu.state = "bad: file too big";
-      return -EFBIG;
-    }
-
-  memcpy(FWU_BUF + g_fwu.len, buf, len);
-  g_fwu.len += len;
-  g_fwu.checked = false;
-  g_fwu.state = "loading";
-  return len;
-}
-
-static int fwu_dev_ioctl(FAR struct file *filep, int cmd, unsigned long arg)
-{
-  int ret;
-
-  if (g_fwu.busy)
-    {
-      return -EBUSY;
-    }
-
-  switch (cmd)
-    {
-      case FWUIOC_RESET:
-        g_fwu.len = 0;
-        g_fwu.checked = false;
-        g_fwu.state = "empty";
-        return OK;
-
-      case FWUIOC_CHECK:
-        return fwu_check();
-
-      case FWUIOC_INSTALL:
-        if (arg != FWU_REAL && arg != FWU_TEST)
-          {
-            return -EINVAL;
-          }
-
-        g_fwu.busy = true;
-        ret = fwu_install((int)arg);
-        g_fwu.busy = false;
-        return ret;
-
-      default:
-        return -ENOTTY;
-    }
-}
-
-static const struct file_operations g_fwu_fops =
-{
-  .read  = fwu_dev_read,
-  .write = fwu_dev_write,
-  .ioctl = fwu_dev_ioctl,
+  .buf             = FWU_BUF,
+  .bufsize         = FWU_BUFSIZE,
+  .hwid            = NVU_HWID,
+  .region_first    = REGION_FIRST,
+  .region_end      = REGION_END,
+  .test_first      = FWU_TEST_FIRST,
+  .read            = emmc_read_block,
+  .write           = emmc_write_block,
+  .begin           = fwu_begin,
+  .end             = fwu_end,
+  .image_check     = fwu_image_check,
+  .sector0_invalid = fwu_sector0_invalid,
 };
+
 #endif /* CONFIG_MT3351_FWUPDATE */
 
 int mt3351_emmc_initialize(void)
@@ -1249,7 +855,7 @@ int mt3351_emmc_initialize(void)
     }
 
 #ifdef CONFIG_MT3351_FWUPDATE
-  ret = register_driver("/dev/fwupdate", &g_fwu_fops, 0666, NULL);
+  ret = nuvi_fwupdate_register(&g_fwu_ops);
   if (ret < 0)
     {
       return ret;

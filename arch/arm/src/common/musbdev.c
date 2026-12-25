@@ -1,5 +1,5 @@
 /****************************************************************************
- * arch/arm/src/sta206x/sta206x_usbdev.c
+ * arch/arm/src/common/musbdev.c
  *
  * SPDX-License-Identifier: Apache-2.0
  *
@@ -20,9 +20,10 @@
  *
  ****************************************************************************/
 
-/* USB device controller driver for the Mentor MUSB (0x10200000, IRQ 60) on
- * the ST STA206X (Garmin nuvi 1390); a port of the nuvi 52's
- * mt3351_usbdev.c.
+/* USB device controller driver for the Mentor MUSB, shared by the MediaTek
+ * MT3351 (Garmin nuvi 52) and the ST STA206x (Garmin nuvi 1390).  The chip
+ * directory's musbdev_port.h has the differences: register base, IRQ, free-
+ * running timer, endpoint and FIFO sizes.
  *
  * Structure follows arch/risc-v/src/mpfs/mpfs_usb.c (same NuttX usbdev
  * interface, request queues, EP0 standard request handling), but the
@@ -33,19 +34,19 @@
  *  - EP0 state machine with a deferred ServicedRxPktRdy ("ackpend"), so a
  *    class driver's EP0 response or a STALL can still be attached to the
  *    SETUP's acknowledge,
- *  - endpoint CSR access through sta206x_ep_getreg16() & co, which use the
+ *  - endpoint CSR access through musbdev_ep_getreg16() & co, which use the
  *    INDEX register + indexed window (default) or the flat per-endpoint
- *    window (CONFIG_STA206X_USBDEV_FLATREGS), always with IRQs off so the
+ *    window (MUSBDEV_FLATREGS), always with IRQs off so the
  *    ISR cannot change INDEX in the middle of an access,
  *  - write-zero-to-clear CSR bits are written as 1 in every
  *    read-modify-write unless they are meant to be cleared.
  *
- * Take-over from the m5 monitor: the monitor has powered the PHY and
- * enumerated as 1209:0002.  arm_usbinitialize() soft-disconnects
+ * Take-over from the boot monitor: the monitor has powered the PHY and
+ * enumerated.  arm_usbinitialize() soft-disconnects
  * (POWER.SOFTCONN = 0), resets all endpoint/FIFO state and marks the
- * controller as owned (sta206x_usbcon.c then stops touching it).  The class
+ * controller as owned (musbdev_usbcon.c then stops touching it).  The class
  * driver's DEV_CONNECT (pullup) sets SOFTCONN again, at least
- * CONFIG_STA206X_USBDEV_DISCONNECT_MS after the disconnect, and the host
+ * MUSBDEV_DISCONNECT_MS after the disconnect, and the host
  * re-enumerates the device with the NuttX class driver's descriptors.
  */
 
@@ -74,61 +75,29 @@
 
 #include "arm_internal.h"
 #include "chip.h"
-#include "hardware/sta206x_usb.h"
+#include "musbdev_regs.h"
+#include "musbdev_port.h"
 
-/* 3.25 MHz MTU free-running counter counts DOWN: negate to count up */
-
-#define STA206X_NOW_HZ        STA_MTU_HZ
-
-/* Debug progress squares: 8x8 at the top of the 1390 framebuffer */
-
-static void sta206x_fbdbg(int step, unsigned int rgb565)
-{
-  volatile uint16_t *fb = (volatile uint16_t *)getreg32(0x10120010);
-
-  if ((uintptr_t)fb < 0x03e00000u || (uintptr_t)fb >= 0x04000000u)
-    {
-      return;
-    }
-
-  for (int y = 0; y < 8; y++)
-    {
-      for (int x = 0; x < 8; x++)
-        {
-          fb[y * 480 + step * 10 + x] = rgb565;
-        }
-    }
-}
-
-#ifdef CONFIG_STA206X_USBDEV
 
 /****************************************************************************
  * Pre-processor Definitions
  ****************************************************************************/
 
-#ifndef CONFIG_STA206X_USBDEV_DISCONNECT_MS
-#  define CONFIG_STA206X_USBDEV_DISCONNECT_MS 100
-#endif
-
 #ifdef CONFIG_USBDEV_DUALSPEED
-#  warning "STA206X USB: only full speed is implemented"
+#  warning "MUSB: only full speed is implemented"
 #endif
 
-#define USB_BASE              STA_USB_BASE
 
-/* Endpoint numbers 1..STA206X_NEPNUM-1 are usable in each direction.  The
- * Garmin loader uses EP1 OUT, EP2 IN, EP3 IN, so at least 1..3 exist.
- */
+/* Endpoint numbers 1..MUSBDEV_NEPNUM-1 are usable in each direction. */
 
-#define STA206X_NEPNUM         4                      /* EP0 + EP1..3 */
-#define STA206X_NEPLIST        (1 + 2 * (STA206X_NEPNUM - 1))
+#define MUSBDEV_NEPLIST        (1 + 2 * (MUSBDEV_NEPNUM - 1))
 #define EP0                   0
 #define EP0_MAXPACKET         64
 
 /* eplist[] index: 0 = EP0, 1..4 = OUT 1..4, 5..8 = IN 1..4 */
 
 #define EPIDX_OUT(n)          (n)
-#define EPIDX_IN(n)           ((STA206X_NEPNUM - 1) + (n))
+#define EPIDX_IN(n)           ((MUSBDEV_NEPNUM - 1) + (n))
 #define EPIDX(eplog)          (USB_EPNO(eplog) == 0 ? 0 : \
                                (USB_ISEPIN(eplog) ? EPIDX_IN(USB_EPNO(eplog)) : \
                                 EPIDX_OUT(USB_EPNO(eplog))))
@@ -141,49 +110,44 @@ static void sta206x_fbdbg(int step, unsigned int rgb565)
 
 #define FIFO_SLOT             64
 
-/* nuvi1390: FIXED FIFOs (CONFIGDATA 0x02): EP1 rx 512 / tx 128, EP2/EP3
- * 16/16.  No FIFOSZ/FIFOADD writes; max packet limited per endpoint.
- */
-
-#define FIFO_MAX(ep)          ((ep) == 1 ? 64 : 16)
 #define FIFO_ADDR_OUT(n)      (64 + 128 * ((n) - 1))
 #define FIFO_ADDR_IN(n)       (64 + 128 * ((n) - 1) + 64)
 
 /* Trace error codes */
 
-#define STA206X_TRACEERR_ALLOCFAIL         0x0001
-#define STA206X_TRACEERR_BADCLEARFEATURE   0x0002
-#define STA206X_TRACEERR_BADEPGETSTATUS    0x0003
-#define STA206X_TRACEERR_BADEPNO           0x0004
-#define STA206X_TRACEERR_BADEPTYPE         0x0005
-#define STA206X_TRACEERR_BADSETADDRESS     0x0006
-#define STA206X_TRACEERR_BADSETFEATURE     0x0007
-#define STA206X_TRACEERR_BINDFAILED        0x0008
-#define STA206X_TRACEERR_DISPATCHSTALL     0x0009
-#define STA206X_TRACEERR_EP0SETUPSTALLED   0x000a
-#define STA206X_TRACEERR_INVALIDCTRLREQ    0x000b
-#define STA206X_TRACEERR_IRQREGISTRATION   0x000c
-#define STA206X_TRACEERR_EP0BADSTATE       0x000d
-#define STA206X_TRACEERR_EP0OUTSIZE        0x000e
-#define STA206X_TRACEERR_EP0BADSETUP       0x000f
-#define STA206X_TRACEERR_RXOVERFLOW        0x0010
-#define STA206X_TRACEERR_BADMAXPACKET      0x0011
+#define MUSBDEV_TRACEERR_ALLOCFAIL         0x0001
+#define MUSBDEV_TRACEERR_BADCLEARFEATURE   0x0002
+#define MUSBDEV_TRACEERR_BADEPGETSTATUS    0x0003
+#define MUSBDEV_TRACEERR_BADEPNO           0x0004
+#define MUSBDEV_TRACEERR_BADEPTYPE         0x0005
+#define MUSBDEV_TRACEERR_BADSETADDRESS     0x0006
+#define MUSBDEV_TRACEERR_BADSETFEATURE     0x0007
+#define MUSBDEV_TRACEERR_BINDFAILED        0x0008
+#define MUSBDEV_TRACEERR_DISPATCHSTALL     0x0009
+#define MUSBDEV_TRACEERR_EP0SETUPSTALLED   0x000a
+#define MUSBDEV_TRACEERR_INVALIDCTRLREQ    0x000b
+#define MUSBDEV_TRACEERR_IRQREGISTRATION   0x000c
+#define MUSBDEV_TRACEERR_EP0BADSTATE       0x000d
+#define MUSBDEV_TRACEERR_EP0OUTSIZE        0x000e
+#define MUSBDEV_TRACEERR_EP0BADSETUP       0x000f
+#define MUSBDEV_TRACEERR_RXOVERFLOW        0x0010
+#define MUSBDEV_TRACEERR_BADMAXPACKET      0x0011
 
 /* Trace interrupt codes */
 
-#define STA206X_TRACEINTID_INTERRUPT       0x0001
-#define STA206X_TRACEINTID_RESET           0x0002
-#define STA206X_TRACEINTID_SUSPEND         0x0003
-#define STA206X_TRACEINTID_RESUME          0x0004
-#define STA206X_TRACEINTID_DISCONNECT      0x0005
-#define STA206X_TRACEINTID_EP0             0x0006
-#define STA206X_TRACEINTID_EPTX            0x0007
-#define STA206X_TRACEINTID_EPRX            0x0008
-#define STA206X_TRACEINTID_SETUP           0x0009
-#define STA206X_TRACEINTID_SETADDRESS      0x000a
-#define STA206X_TRACEINTID_DISPATCH        0x000b
-#define STA206X_TRACEINTID_SETUPEND        0x000c
-#define STA206X_TRACEINTID_SENTSTALL       0x000d
+#define MUSBDEV_TRACEINTID_INTERRUPT       0x0001
+#define MUSBDEV_TRACEINTID_RESET           0x0002
+#define MUSBDEV_TRACEINTID_SUSPEND         0x0003
+#define MUSBDEV_TRACEINTID_RESUME          0x0004
+#define MUSBDEV_TRACEINTID_DISCONNECT      0x0005
+#define MUSBDEV_TRACEINTID_EP0             0x0006
+#define MUSBDEV_TRACEINTID_EPTX            0x0007
+#define MUSBDEV_TRACEINTID_EPRX            0x0008
+#define MUSBDEV_TRACEINTID_SETUP           0x0009
+#define MUSBDEV_TRACEINTID_SETADDRESS      0x000a
+#define MUSBDEV_TRACEINTID_DISPATCH        0x000b
+#define MUSBDEV_TRACEINTID_SETUPEND        0x000c
+#define MUSBDEV_TRACEINTID_SENTSTALL       0x000d
 
 #ifdef CONFIG_ENDIAN_BIG
 #  define LSB 1
@@ -193,14 +157,14 @@ static void sta206x_fbdbg(int step, unsigned int rgb565)
 #  define MSB 1
 #endif
 
-#define sta206x_rqempty(q)     ((q)->head == NULL)
-#define sta206x_rqpeek(q)      ((q)->head)
+#define musbdev_rqempty(q)     ((q)->head == NULL)
+#define musbdev_rqpeek(q)      ((q)->head)
 
 /****************************************************************************
  * Private Types
  ****************************************************************************/
 
-enum sta206x_ep0state_e
+enum musbdev_ep0state_e
 {
   EP0STATE_IDLE = 0,     /* Waiting for SETUP */
   EP0STATE_OUTDATA,      /* Receiving the OUT data stage */
@@ -210,7 +174,7 @@ enum sta206x_ep0state_e
   EP0STATE_STALLED       /* SendStall given */
 };
 
-enum sta206x_epstate_e
+enum musbdev_epstate_e
 {
   EPSTATE_DISABLED = 0,
   EPSTATE_IDLE,
@@ -218,7 +182,7 @@ enum sta206x_epstate_e
   EPSTATE_STALLED
 };
 
-enum sta206x_devstate_e
+enum musbdev_devstate_e
 {
   DEVSTATE_SUSPENDED = 0,
   DEVSTATE_POWERED,
@@ -227,24 +191,24 @@ enum sta206x_devstate_e
   DEVSTATE_CONFIGURED
 };
 
-struct sta206x_req_s
+struct musbdev_req_s
 {
   struct usbdev_req_s req;           /* Standard USB request (must be first) */
-  struct sta206x_req_s *flink;
+  struct musbdev_req_s *flink;
   uint16_t inflight;                 /* IN: bytes in the FIFO now */
 };
 
-struct sta206x_rqhead_s
+struct musbdev_rqhead_s
 {
-  struct sta206x_req_s *head;
-  struct sta206x_req_s *tail;
+  struct musbdev_req_s *head;
+  struct musbdev_req_s *tail;
 };
 
-struct sta206x_ep_s
+struct musbdev_ep_s
 {
   struct usbdev_ep_s ep;             /* Standard endpoint (must be first) */
-  struct sta206x_usbdev_s *dev;
-  struct sta206x_rqhead_s reqq;
+  struct musbdev_s *dev;
+  struct musbdev_rqhead_s reqq;
   uint8_t epno;                      /* Physical endpoint number */
   uint8_t in:1;                      /* IN (TX) direction */
   uint8_t stalled:1;
@@ -255,7 +219,7 @@ struct sta206x_ep_s
   volatile uint8_t epstate;
 };
 
-struct sta206x_usbdev_s
+struct musbdev_s
 {
   struct usbdev_s usbdev;            /* Must be first */
   struct usbdevclass_driver_s *driver;
@@ -273,7 +237,7 @@ struct sta206x_usbdev_s
   uint16_t epavail;                  /* Bit set of free eplist[] entries */
   uint32_t disc_t0;                  /* free-run count when soft-disconnected */
 
-  struct sta206x_ep_s eplist[STA206X_NEPLIST];
+  struct musbdev_ep_s eplist[MUSBDEV_NEPLIST];
 
   uint8_t ep0out[EP0_MAXPACKET];     /* EP0 OUT data stage buffer */
 };
@@ -282,96 +246,96 @@ struct sta206x_usbdev_s
  * Private Function Prototypes
  ****************************************************************************/
 
-static int  sta206x_ep_configure(struct usbdev_ep_s *ep,
+static int  musbdev_ep_configure(struct usbdev_ep_s *ep,
                                 const struct usb_epdesc_s *desc, bool last);
-static int  sta206x_ep_disable(struct usbdev_ep_s *ep);
-static struct usbdev_req_s *sta206x_ep_allocreq(struct usbdev_ep_s *ep);
-static void sta206x_ep_freereq(struct usbdev_ep_s *ep,
+static int  musbdev_ep_disable(struct usbdev_ep_s *ep);
+static struct usbdev_req_s *musbdev_ep_allocreq(struct usbdev_ep_s *ep);
+static void musbdev_ep_freereq(struct usbdev_ep_s *ep,
                               struct usbdev_req_s *req);
 #ifdef CONFIG_USBDEV_DMA
-static void *sta206x_ep_allocbuffer(struct usbdev_ep_s *ep, uint16_t nbytes);
-static void sta206x_ep_freebuffer(struct usbdev_ep_s *ep, void *buf);
+static void *musbdev_ep_allocbuffer(struct usbdev_ep_s *ep, uint16_t nbytes);
+static void musbdev_ep_freebuffer(struct usbdev_ep_s *ep, void *buf);
 #endif
-static int  sta206x_ep_submit(struct usbdev_ep_s *ep,
+static int  musbdev_ep_submit(struct usbdev_ep_s *ep,
                              struct usbdev_req_s *req);
-static int  sta206x_ep_cancel(struct usbdev_ep_s *ep,
+static int  musbdev_ep_cancel(struct usbdev_ep_s *ep,
                              struct usbdev_req_s *req);
-static int  sta206x_ep_stallresume(struct usbdev_ep_s *ep, bool resume);
+static int  musbdev_ep_stallresume(struct usbdev_ep_s *ep, bool resume);
 
-static struct usbdev_ep_s *sta206x_allocep(struct usbdev_s *dev,
+static struct usbdev_ep_s *musbdev_allocep(struct usbdev_s *dev,
                                           uint8_t epno, bool in,
                                           uint8_t eptype);
-static void sta206x_freeep(struct usbdev_s *dev, struct usbdev_ep_s *ep);
-static int  sta206x_getframe(struct usbdev_s *dev);
-static int  sta206x_wakeup(struct usbdev_s *dev);
-static int  sta206x_selfpowered(struct usbdev_s *dev, bool selfpowered);
-static int  sta206x_pullup(struct usbdev_s *dev, bool enable);
+static void musbdev_freeep(struct usbdev_s *dev, struct usbdev_ep_s *ep);
+static int  musbdev_getframe(struct usbdev_s *dev);
+static int  musbdev_wakeup(struct usbdev_s *dev);
+static int  musbdev_selfpowered(struct usbdev_s *dev, bool selfpowered);
+static int  musbdev_pullup(struct usbdev_s *dev, bool enable);
 
-static void sta206x_ep0_send(struct sta206x_usbdev_s *priv);
-static void sta206x_ep_txstart(struct sta206x_ep_s *privep);
-static void sta206x_ep_rxpoll(struct sta206x_ep_s *privep);
+static void musbdev_ep0_send(struct musbdev_s *priv);
+static void musbdev_ep_txstart(struct musbdev_ep_s *privep);
+static void musbdev_ep_rxpoll(struct musbdev_ep_s *privep);
 
 /****************************************************************************
  * Private Data
  ****************************************************************************/
 
-static struct sta206x_usbdev_s g_usbdev;
+static struct musbdev_s g_usbdev;
 
 static const struct usbdev_epops_s g_epops =
 {
-  .configure   = sta206x_ep_configure,
-  .disable     = sta206x_ep_disable,
-  .allocreq    = sta206x_ep_allocreq,
-  .freereq     = sta206x_ep_freereq,
+  .configure   = musbdev_ep_configure,
+  .disable     = musbdev_ep_disable,
+  .allocreq    = musbdev_ep_allocreq,
+  .freereq     = musbdev_ep_freereq,
 #ifdef CONFIG_USBDEV_DMA
-  .allocbuffer = sta206x_ep_allocbuffer,
-  .freebuffer  = sta206x_ep_freebuffer,
+  .allocbuffer = musbdev_ep_allocbuffer,
+  .freebuffer  = musbdev_ep_freebuffer,
 #endif
-  .submit      = sta206x_ep_submit,
-  .cancel      = sta206x_ep_cancel,
-  .stall       = sta206x_ep_stallresume,
+  .submit      = musbdev_ep_submit,
+  .cancel      = musbdev_ep_cancel,
+  .stall       = musbdev_ep_stallresume,
 };
 
 static const struct usbdev_ops_s g_devops =
 {
-  .allocep     = sta206x_allocep,
-  .freeep      = sta206x_freeep,
-  .getframe    = sta206x_getframe,
-  .wakeup      = sta206x_wakeup,
-  .selfpowered = sta206x_selfpowered,
-  .pullup      = sta206x_pullup,
+  .allocep     = musbdev_allocep,
+  .freeep      = musbdev_freeep,
+  .getframe    = musbdev_getframe,
+  .wakeup      = musbdev_wakeup,
+  .selfpowered = musbdev_selfpowered,
+  .pullup      = musbdev_pullup,
 };
 
 /****************************************************************************
  * Public Data
  ****************************************************************************/
 
-/* Set once this driver owns the MUSB: sta206x_usbcon.c then never touches
+/* Set once this driver owns the MUSB: musbdev_usbcon.c then never touches
  * the controller again (its output goes to a RAM log instead).
  */
 
-volatile int g_sta206x_usbdev_owned;
+volatile int g_musbdev_owned;
 
-#ifdef CONFIG_STA206X_USBDEV_ONDEMAND
+#ifdef MUSBDEV_ONDEMAND
 /* usbcon's interrupt enables at the take-over, restored at the hand-back */
 
 static uint8_t  g_usbcon_intrusbe;
 static uint16_t g_usbcon_intrtxe;
 static uint16_t g_usbcon_intrrxe;
 
-void sta206x_usbcon_resume(uint8_t intrusbe, uint16_t intrtxe,
+void musbdev_usbcon_resume(uint8_t intrusbe, uint16_t intrtxe,
                            uint16_t intrrxe);
 #endif
 
 /****************************************************************************
- * Debug log / event trace (uncached RAM at CONFIG_STA206X_USBDEV_LOGADDR)
+ * Debug log / event trace (uncached RAM at MUSBDEV_LOGADDR)
  ****************************************************************************/
 
 #define LOG_MAGIC         0x474f4c55            /* 'ULOG' */
-#define LOG_HDR           ((volatile uint32_t *)CONFIG_STA206X_USBDEV_LOGADDR)
+#define LOG_HDR           ((volatile uint32_t *)MUSBDEV_LOGADDR)
 #define LOG_NEVT          512
-#define LOG_EVT           ((volatile uint32_t *)(CONFIG_STA206X_USBDEV_LOGADDR + 0x20))
-#define LOG_TEXT          ((volatile char *)(CONFIG_STA206X_USBDEV_LOGADDR + 0x1100))
+#define LOG_EVT           ((volatile uint32_t *)(MUSBDEV_LOGADDR + 0x20))
+#define LOG_TEXT          ((volatile char *)(MUSBDEV_LOGADDR + 0x1100))
 
 /* Event codes (code << 24 | 24 bits of data) */
 
@@ -394,36 +358,36 @@ void sta206x_usbcon_resume(uint8_t intrusbe, uint16_t intrtxe,
 #define EVT_RX            0x32   /* epno << 16 | count */
 #define EVT_EPSTALL       0x33   /* in << 4 | epno */
 
-static void sta206x_log_init(void)
+static void musbdev_log_init(void)
 {
   LOG_HDR[1] = 0;
-  LOG_HDR[2] = CONFIG_STA206X_USBDEV_LOGSIZE;
+  LOG_HDR[2] = MUSBDEV_LOGSIZE;
   LOG_HDR[3] = 0;
   LOG_HDR[0] = LOG_MAGIC;
 }
 
-static void sta206x_evt(uint8_t code, uint32_t data)
+static void musbdev_evt(uint8_t code, uint32_t data)
 {
   irqstate_t flags = up_irq_save();
   uint32_t n = LOG_HDR[3];
 
-  LOG_EVT[2 * (n % LOG_NEVT)]     = 0u - getreg32(STA_FREERUN);
+  LOG_EVT[2 * (n % LOG_NEVT)]     = MUSBDEV_NOW();
   LOG_EVT[2 * (n % LOG_NEVT) + 1] = ((uint32_t)code << 24) |
                                     (data & 0xffffff);
   LOG_HDR[3] = n + 1;
   up_irq_restore(flags);
 }
 
-/* Console text after the take-over (called by sta206x_usbcon.c). */
+/* Console text after the take-over (called by musbdev_usbcon.c). */
 
-void sta206x_usbdev_log(const char *buf, size_t len)
+void musbdev_log(const char *buf, size_t len)
 {
   irqstate_t flags = up_irq_save();
   uint32_t head = LOG_HDR[1];
 
   while (len-- > 0)
     {
-      LOG_TEXT[head % CONFIG_STA206X_USBDEV_LOGSIZE] = *buf++;
+      LOG_TEXT[head % MUSBDEV_LOGSIZE] = *buf++;
       head++;
     }
 
@@ -462,22 +426,22 @@ static inline void usb_putreg16(uint16_t val, unsigned int off)
  * cannot interleave; single core.  A sequence of helper calls does not
  * need to be atomic as each call selects INDEX itself.
  *
- * Flat mode (CONFIG_STA206X_USBDEV_FLATREGS): +0x100 + 0x10 * ep.
+ * Flat mode (MUSBDEV_FLATREGS): +0x100 + 0x10 * ep.
  */
 
-#ifdef CONFIG_STA206X_USBDEV_FLATREGS
-static inline uint16_t sta206x_ep_getreg16(uint8_t epno, unsigned int off)
+#ifdef MUSBDEV_FLATREGS
+static inline uint16_t musbdev_ep_getreg16(uint8_t epno, unsigned int off)
 {
   return getreg16(USB_BASE + MUSB_FLAT_BASE + MUSB_FLAT_STRIDE * epno + off);
 }
 
-static inline void sta206x_ep_putreg16(uint8_t epno, unsigned int off,
+static inline void musbdev_ep_putreg16(uint8_t epno, unsigned int off,
                                       uint16_t val)
 {
   putreg16(val, USB_BASE + MUSB_FLAT_BASE + MUSB_FLAT_STRIDE * epno + off);
 }
 #else
-static inline uint16_t sta206x_ep_getreg16(uint8_t epno, unsigned int off)
+static inline uint16_t musbdev_ep_getreg16(uint8_t epno, unsigned int off)
 {
   irqstate_t flags = up_irq_save();
   uint16_t val;
@@ -488,7 +452,7 @@ static inline uint16_t sta206x_ep_getreg16(uint8_t epno, unsigned int off)
   return val;
 }
 
-static inline void sta206x_ep_putreg16(uint8_t epno, unsigned int off,
+static inline void musbdev_ep_putreg16(uint8_t epno, unsigned int off,
                                       uint16_t val)
 {
   irqstate_t flags = up_irq_save();
@@ -504,31 +468,31 @@ static inline void sta206x_ep_putreg16(uint8_t epno, unsigned int off,
  * listed in 'clr'.
  */
 
-static void sta206x_ep_modreg16(uint8_t epno, unsigned int off,
+static void musbdev_ep_modreg16(uint8_t epno, unsigned int off,
                                uint16_t wzc, uint16_t clr, uint16_t set)
 {
   irqstate_t flags = up_irq_save();
   uint16_t val;
 
-  val = sta206x_ep_getreg16(epno, off);
+  val = musbdev_ep_getreg16(epno, off);
   val = ((val | wzc) & ~clr) | set;
-  sta206x_ep_putreg16(epno, off, val);
+  musbdev_ep_putreg16(epno, off, val);
   up_irq_restore(flags);
 }
 
-#define txcsr_get(ep)          sta206x_ep_getreg16(ep, MUSB_EP_TXCSR)
-#define rxcsr_get(ep)          sta206x_ep_getreg16(ep, MUSB_EP_RXCSR)
-#define txcsr_mod(ep, c, s)    sta206x_ep_modreg16(ep, MUSB_EP_TXCSR, \
+#define txcsr_get(ep)          musbdev_ep_getreg16(ep, MUSB_EP_TXCSR)
+#define rxcsr_get(ep)          musbdev_ep_getreg16(ep, MUSB_EP_RXCSR)
+#define txcsr_mod(ep, c, s)    musbdev_ep_modreg16(ep, MUSB_EP_TXCSR, \
                                                   MUSB_TXCSR_WZC_BITS, c, s)
-#define rxcsr_mod(ep, c, s)    sta206x_ep_modreg16(ep, MUSB_EP_RXCSR, \
+#define rxcsr_mod(ep, c, s)    musbdev_ep_modreg16(ep, MUSB_EP_RXCSR, \
                                                   MUSB_RXCSR_WZC_BITS, c, s)
-#define csr0_get()             sta206x_ep_getreg16(EP0, MUSB_EP_CSR0)
-#define csr0_put(v)            sta206x_ep_putreg16(EP0, MUSB_EP_CSR0, v)
+#define csr0_get()             musbdev_ep_getreg16(EP0, MUSB_EP_CSR0)
+#define csr0_put(v)            musbdev_ep_putreg16(EP0, MUSB_EP_CSR0, v)
 
 /* FIFO size/address registers are always indexed. */
 
-static void __attribute__((unused))
-sta206x_ep_fifoconfig(uint8_t epno, bool in, uint16_t addr,
+#ifdef MUSBDEV_DYNFIFO
+static void musbdev_ep_fifoconfig(uint8_t epno, bool in, uint16_t addr,
                                  uint16_t size)
 {
   irqstate_t flags = up_irq_save();
@@ -553,8 +517,9 @@ sta206x_ep_fifoconfig(uint8_t epno, bool in, uint16_t addr,
 
   up_irq_restore(flags);
 }
+#endif
 
-static void sta206x_fifo_write(uint8_t epno, const uint8_t *buf, size_t n)
+static void musbdev_fifo_write(uint8_t epno, const uint8_t *buf, size_t n)
 {
   uintptr_t fifo = USB_BASE + MUSB_FIFO(epno);
 
@@ -564,7 +529,7 @@ static void sta206x_fifo_write(uint8_t epno, const uint8_t *buf, size_t n)
     }
 }
 
-static void sta206x_fifo_read(uint8_t epno, uint8_t *buf, size_t n)
+static void musbdev_fifo_read(uint8_t epno, uint8_t *buf, size_t n)
 {
   uintptr_t fifo = USB_BASE + MUSB_FIFO(epno);
 
@@ -574,7 +539,7 @@ static void sta206x_fifo_read(uint8_t epno, uint8_t *buf, size_t n)
     }
 }
 
-static void sta206x_fifo_drain(uint8_t epno, size_t n)
+static void musbdev_fifo_drain(uint8_t epno, size_t n)
 {
   uintptr_t fifo = USB_BASE + MUSB_FIFO(epno);
 
@@ -584,16 +549,16 @@ static void sta206x_fifo_drain(uint8_t epno, size_t n)
     }
 }
 
-static inline uint32_t sta206x_now(void)
+static inline uint32_t musbdev_now(void)
 {
-  return 0u - getreg32(STA_FREERUN);      /* 3.25 MHz, made up-counting */
+  return MUSBDEV_NOW();
 }
 
-static void sta206x_wait_since(uint32_t t0, uint32_t ms)
+static void musbdev_wait_since(uint32_t t0, uint32_t ms)
 {
-  uint32_t ticks = (uint32_t)(((uint64_t)STA206X_NOW_HZ * ms) / 1000);
+  uint32_t ticks = (uint32_t)(((uint64_t)MUSBDEV_NOW_HZ * ms) / 1000);
 
-  while ((uint32_t)(sta206x_now() - t0) < ticks)
+  while ((uint32_t)(musbdev_now() - t0) < ticks)
     {
     }
 }
@@ -602,9 +567,9 @@ static void sta206x_wait_since(uint32_t t0, uint32_t ms)
  * Request queue helpers (callers hold IRQs off)
  ****************************************************************************/
 
-static struct sta206x_req_s *sta206x_req_dequeue(struct sta206x_rqhead_s *q)
+static struct musbdev_req_s *musbdev_req_dequeue(struct musbdev_rqhead_s *q)
 {
-  struct sta206x_req_s *ret = q->head;
+  struct musbdev_req_s *ret = q->head;
 
   if (ret != NULL)
     {
@@ -620,8 +585,8 @@ static struct sta206x_req_s *sta206x_req_dequeue(struct sta206x_rqhead_s *q)
   return ret;
 }
 
-static void sta206x_req_enqueue(struct sta206x_rqhead_s *q,
-                               struct sta206x_req_s *req)
+static void musbdev_req_enqueue(struct musbdev_rqhead_s *q,
+                               struct musbdev_req_s *req)
 {
   req->flink = NULL;
   if (q->head == NULL)
@@ -636,9 +601,9 @@ static void sta206x_req_enqueue(struct sta206x_rqhead_s *q,
     }
 }
 
-static void sta206x_req_complete(struct sta206x_ep_s *privep, int16_t result)
+static void musbdev_req_complete(struct musbdev_ep_s *privep, int16_t result)
 {
-  struct sta206x_req_s *privreq = sta206x_req_dequeue(&privep->reqq);
+  struct musbdev_req_s *privreq = musbdev_req_dequeue(&privep->reqq);
 
   if (privreq != NULL)
     {
@@ -654,13 +619,13 @@ static void sta206x_req_complete(struct sta206x_ep_s *privep, int16_t result)
     }
 }
 
-static void sta206x_req_cancel(struct sta206x_ep_s *privep, int16_t result)
+static void musbdev_req_cancel(struct musbdev_ep_s *privep, int16_t result)
 {
-  while (!sta206x_rqempty(&privep->reqq))
+  while (!musbdev_rqempty(&privep->reqq))
     {
       usbtrace(TRACE_COMPLETE(privep->epno),
-               sta206x_rqpeek(&privep->reqq)->req.xfrd);
-      sta206x_req_complete(privep, result);
+               musbdev_rqpeek(&privep->reqq)->req.xfrd);
+      musbdev_req_complete(privep, result);
     }
 }
 
@@ -670,7 +635,7 @@ static void sta206x_req_cancel(struct sta206x_ep_s *privep, int16_t result)
 
 /* Write the owed ServicedRxPktRdy (if any) together with 'bits'. */
 
-static void sta206x_ep0_ack(struct sta206x_usbdev_s *priv, uint16_t bits)
+static void musbdev_ep0_ack(struct musbdev_s *priv, uint16_t bits)
 {
   uint16_t v = priv->ep0ackpend | bits;
 
@@ -681,42 +646,42 @@ static void sta206x_ep0_ack(struct sta206x_usbdev_s *priv, uint16_t bits)
     }
 }
 
-static void sta206x_ep0_stall(struct sta206x_usbdev_s *priv)
+static void musbdev_ep0_stall(struct musbdev_s *priv)
 {
-  struct sta206x_ep_s *ep0 = &priv->eplist[EP0];
+  struct musbdev_ep_s *ep0 = &priv->eplist[EP0];
 
   usbtrace(TRACE_EPSTALL, EP0);
-  sta206x_evt(EVT_EP0STALL, priv->ctrl.req);
-  sta206x_req_cancel(ep0, -EPERM);
-  sta206x_ep0_ack(priv, MUSB_CSR0_SENDSTALL);
+  musbdev_evt(EVT_EP0STALL, priv->ctrl.req);
+  musbdev_req_cancel(ep0, -EPERM);
+  musbdev_ep0_ack(priv, MUSB_CSR0_SENDSTALL);
   priv->ep0state = EP0STATE_STALLED;
 }
 
 /* Status-only response (no data stage, or after an OUT data stage). */
 
-static void sta206x_ep0_status(struct sta206x_usbdev_s *priv)
+static void musbdev_ep0_status(struct musbdev_s *priv)
 {
-  sta206x_ep0_ack(priv, MUSB_CSR0_DATAEND);
+  musbdev_ep0_ack(priv, MUSB_CSR0_DATAEND);
   priv->ep0state = EP0STATE_STATUS;
 }
 
 /* Send a short IN response generated by this driver (GET_STATUS). */
 
-static void sta206x_ep0_respond(struct sta206x_usbdev_s *priv,
+static void musbdev_ep0_respond(struct musbdev_s *priv,
                                const uint8_t *buf, size_t len)
 {
-  sta206x_ep0_ack(priv, 0);                       /* ServicedRxPktRdy */
-  sta206x_fifo_write(EP0, buf, len);
+  musbdev_ep0_ack(priv, 0);                       /* ServicedRxPktRdy */
+  musbdev_fifo_write(EP0, buf, len);
   csr0_put(MUSB_CSR0_TXPKTRDY | MUSB_CSR0_DATAEND);
   priv->ep0state = EP0STATE_STATUS;
 }
 
 /* Load the next IN data stage packet from the head EP0 request. */
 
-static void sta206x_ep0_send(struct sta206x_usbdev_s *priv)
+static void musbdev_ep0_send(struct musbdev_s *priv)
 {
-  struct sta206x_ep_s *ep0 = &priv->eplist[EP0];
-  struct sta206x_req_s *privreq = sta206x_rqpeek(&ep0->reqq);
+  struct musbdev_ep_s *ep0 = &priv->eplist[EP0];
+  struct musbdev_req_s *privreq = musbdev_rqpeek(&ep0->reqq);
   uint16_t wlength = GETUINT16(priv->ctrl.len);
   size_t remaining;
   size_t n;
@@ -730,7 +695,7 @@ static void sta206x_ep0_send(struct sta206x_usbdev_s *priv)
   remaining = privreq->req.len - privreq->req.xfrd;
   n = remaining > EP0_MAXPACKET ? EP0_MAXPACKET : remaining;
 
-  sta206x_fifo_write(EP0, privreq->req.buf + privreq->req.xfrd, n);
+  musbdev_fifo_write(EP0, privreq->req.buf + privreq->req.xfrd, n);
   privreq->req.xfrd += n;
 
   /* A full packet that ends the request needs a ZLP after it only if the
@@ -747,7 +712,7 @@ static void sta206x_ep0_send(struct sta206x_usbdev_s *priv)
       csr0_put(MUSB_CSR0_TXPKTRDY | MUSB_CSR0_DATAEND);
       priv->ep0state = EP0STATE_STATUS;
       usbtrace(TRACE_COMPLETE(EP0), privreq->req.xfrd);
-      sta206x_req_complete(ep0, OK);
+      musbdev_req_complete(ep0, OK);
     }
   else
     {
@@ -756,17 +721,17 @@ static void sta206x_ep0_send(struct sta206x_usbdev_s *priv)
     }
 }
 
-static void sta206x_ep0_dispatch(struct sta206x_usbdev_s *priv)
+static void musbdev_ep0_dispatch(struct musbdev_s *priv)
 {
   uint8_t *dataout = NULL;
   size_t outlen = 0;
   int ret;
 
-  usbtrace(TRACE_INTDECODE(STA206X_TRACEINTID_DISPATCH), priv->ctrl.req);
+  usbtrace(TRACE_INTDECODE(MUSBDEV_TRACEINTID_DISPATCH), priv->ctrl.req);
 
   if (priv->driver == NULL)
     {
-      sta206x_ep0_stall(priv);
+      musbdev_ep0_stall(priv);
       return;
     }
 
@@ -777,7 +742,7 @@ static void sta206x_ep0_dispatch(struct sta206x_usbdev_s *priv)
     }
 
   /* The class driver normally answers synchronously with EP_SUBMIT on
-   * EP0 (sta206x_ep_submit then gives the ack).  A later submit from
+   * EP0 (musbdev_ep_submit then gives the ack).  A later submit from
    * another context also works, as the ack stays owed in ep0ackpend.
    */
 
@@ -786,17 +751,17 @@ static void sta206x_ep0_dispatch(struct sta206x_usbdev_s *priv)
                     dataout, outlen);
   if (ret < 0)
     {
-      usbtrace(TRACE_DEVERROR(STA206X_TRACEERR_DISPATCHSTALL), -ret);
-      sta206x_ep0_stall(priv);
+      usbtrace(TRACE_DEVERROR(MUSBDEV_TRACEERR_DISPATCHSTALL), -ret);
+      musbdev_ep0_stall(priv);
     }
 }
 
-static struct sta206x_ep_s *sta206x_ep_byaddr(struct sta206x_usbdev_s *priv,
+static struct musbdev_ep_s *musbdev_ep_byaddr(struct musbdev_s *priv,
                                             uint8_t addr)
 {
   uint8_t epno = USB_EPNO(addr);
 
-  if (epno >= STA206X_NEPNUM)
+  if (epno >= MUSBDEV_NEPNUM)
     {
       return NULL;
     }
@@ -804,30 +769,30 @@ static struct sta206x_ep_s *sta206x_ep_byaddr(struct sta206x_usbdev_s *priv,
   return &priv->eplist[EPIDX(addr)];
 }
 
-static int sta206x_ep_stall(struct sta206x_ep_s *privep);
-static int sta206x_ep_resume(struct sta206x_ep_s *privep);
+static int musbdev_ep_stall(struct musbdev_ep_s *privep);
+static int musbdev_ep_resume(struct musbdev_ep_s *privep);
 
 /* Handle a SETUP packet (priv->ctrl, and for OUT requests priv->ep0out). */
 
-static void sta206x_ep0_setup(struct sta206x_usbdev_s *priv)
+static void musbdev_ep0_setup(struct musbdev_s *priv)
 {
-  struct sta206x_ep_s *privep;
+  struct musbdev_ep_s *privep;
   uint16_t value = GETUINT16(priv->ctrl.value);
   uint16_t index = GETUINT16(priv->ctrl.index);
   uint16_t len   = GETUINT16(priv->ctrl.len);
   uint8_t  recip = priv->ctrl.type & USB_REQ_RECIPIENT_MASK;
   uint8_t  resp[2];
 
-  usbtrace(TRACE_INTDECODE(STA206X_TRACEINTID_SETUP), priv->ctrl.req);
-  sta206x_evt(EVT_SETUP, ((uint32_t)priv->ctrl.type << 16) |
+  usbtrace(TRACE_INTDECODE(MUSBDEV_TRACEINTID_SETUP), priv->ctrl.req);
+  musbdev_evt(EVT_SETUP, ((uint32_t)priv->ctrl.type << 16) |
              ((uint32_t)priv->ctrl.req << 8) | (value & 0xff));
-  sta206x_evt(EVT_SETUPLEN, ((uint32_t)(value >> 8) << 16) | len);
+  musbdev_evt(EVT_SETUPLEN, ((uint32_t)(value >> 8) << 16) | len);
   uinfo("SETUP %02x %02x v=%04x i=%04x l=%u\n", priv->ctrl.type,
         priv->ctrl.req, value, index, len);
 
   if ((priv->ctrl.type & USB_REQ_TYPE_MASK) != USB_REQ_TYPE_STANDARD)
     {
-      sta206x_ep0_dispatch(priv);
+      musbdev_ep0_dispatch(priv);
       return;
     }
 
@@ -837,8 +802,8 @@ static void sta206x_ep0_setup(struct sta206x_usbdev_s *priv)
         if (len != 2 || (priv->ctrl.type & USB_REQ_DIR_IN) == 0 ||
             value != 0)
           {
-            usbtrace(TRACE_DEVERROR(STA206X_TRACEERR_BADEPGETSTATUS), 0);
-            sta206x_ep0_stall(priv);
+            usbtrace(TRACE_DEVERROR(MUSBDEV_TRACEERR_BADEPGETSTATUS), 0);
+            musbdev_ep0_stall(priv);
             break;
           }
 
@@ -846,10 +811,10 @@ static void sta206x_ep0_setup(struct sta206x_usbdev_s *priv)
         resp[1] = 0;
         if (recip == USB_REQ_RECIPIENT_ENDPOINT)
           {
-            privep = sta206x_ep_byaddr(priv, index & 0xff);
+            privep = musbdev_ep_byaddr(priv, index & 0xff);
             if (privep == NULL)
               {
-                sta206x_ep0_stall(priv);
+                musbdev_ep0_stall(priv);
                 break;
               }
 
@@ -860,7 +825,7 @@ static void sta206x_ep0_setup(struct sta206x_usbdev_s *priv)
             resp[0] = priv->selfpowered << USB_FEATURE_SELFPOWERED;
           }
 
-        sta206x_ep0_respond(priv, resp, 2);
+        musbdev_ep0_respond(priv, resp, 2);
         break;
 
       case USB_REQ_CLEARFEATURE:
@@ -871,22 +836,22 @@ static void sta206x_ep0_setup(struct sta206x_usbdev_s *priv)
                 recip == USB_REQ_RECIPIENT_DEVICE &&
                 value == USB_FEATURE_TESTMODE)
               {
-                sta206x_ep0_status(priv);         /* accept, ignore */
+                musbdev_ep0_status(priv);         /* accept, ignore */
               }
             else
               {
-                sta206x_ep0_dispatch(priv);
+                musbdev_ep0_dispatch(priv);
               }
 
             break;
           }
 
-        privep = sta206x_ep_byaddr(priv, index & 0xff);
+        privep = musbdev_ep_byaddr(priv, index & 0xff);
         if (privep == NULL || value != USB_FEATURE_ENDPOINTHALT ||
             len != 0)
           {
-            usbtrace(TRACE_DEVERROR(STA206X_TRACEERR_BADCLEARFEATURE), 0);
-            sta206x_ep0_stall(priv);
+            usbtrace(TRACE_DEVERROR(MUSBDEV_TRACEERR_BADCLEARFEATURE), 0);
+            musbdev_ep0_stall(priv);
             break;
           }
 
@@ -894,37 +859,37 @@ static void sta206x_ep0_setup(struct sta206x_usbdev_s *priv)
           {
             if (priv->ctrl.req == USB_REQ_SETFEATURE)
               {
-                sta206x_ep_stall(privep);
+                musbdev_ep_stall(privep);
               }
             else
               {
-                sta206x_ep_resume(privep);
+                musbdev_ep_resume(privep);
               }
           }
 
-        sta206x_ep0_status(priv);
+        musbdev_ep0_status(priv);
         break;
 
       case USB_REQ_SETADDRESS:
         if (recip != USB_REQ_RECIPIENT_DEVICE || index != 0 ||
             len != 0 || value > 127)
           {
-            usbtrace(TRACE_DEVERROR(STA206X_TRACEERR_BADSETADDRESS), 0);
-            sta206x_ep0_stall(priv);
+            usbtrace(TRACE_DEVERROR(MUSBDEV_TRACEERR_BADSETADDRESS), 0);
+            musbdev_ep0_stall(priv);
             break;
           }
 
         /* FADDR is written after the status stage completed. */
 
-        usbtrace(TRACE_INTDECODE(STA206X_TRACEINTID_SETADDRESS), value);
-        sta206x_fbdbg(25, 0x07ff);                /* cyan: SET_ADDRESS */
+        usbtrace(TRACE_INTDECODE(MUSBDEV_TRACEINTID_SETADDRESS), value);
+        musbdev_fbdbg(25, 0x07ff);                /* cyan: SET_ADDRESS */
         priv->devaddr = value;
         priv->setaddr = true;
-        sta206x_ep0_status(priv);
+        musbdev_ep0_status(priv);
         break;
 
       case USB_REQ_SYNCHFRAME:
-        sta206x_ep0_stall(priv);
+        musbdev_ep0_stall(priv);
         break;
 
       case USB_REQ_GETDESCRIPTOR:
@@ -933,31 +898,31 @@ static void sta206x_ep0_setup(struct sta206x_usbdev_s *priv)
       case USB_REQ_SETCONFIGURATION:
       case USB_REQ_GETINTERFACE:
       case USB_REQ_SETINTERFACE:
-        sta206x_ep0_dispatch(priv);
+        musbdev_ep0_dispatch(priv);
         break;
 
       default:
-        usbtrace(TRACE_DEVERROR(STA206X_TRACEERR_INVALIDCTRLREQ),
+        usbtrace(TRACE_DEVERROR(MUSBDEV_TRACEERR_INVALIDCTRLREQ),
                  priv->ctrl.req);
-        sta206x_ep0_stall(priv);
+        musbdev_ep0_stall(priv);
         break;
     }
 }
 
 /* EP0 interrupt (INTRTX bit 0). */
 
-static void sta206x_ep0_interrupt(struct sta206x_usbdev_s *priv)
+static void musbdev_ep0_interrupt(struct musbdev_s *priv)
 {
-  struct sta206x_ep_s *ep0 = &priv->eplist[EP0];
+  struct musbdev_ep_s *ep0 = &priv->eplist[EP0];
   uint16_t csr = csr0_get();
   uint16_t count;
 
-  usbtrace(TRACE_INTDECODE(STA206X_TRACEINTID_EP0), csr);
-  sta206x_evt(EVT_EP0, ((uint32_t)priv->ep0state << 16) | csr);
+  usbtrace(TRACE_INTDECODE(MUSBDEV_TRACEINTID_EP0), csr);
+  musbdev_evt(EVT_EP0, ((uint32_t)priv->ep0state << 16) | csr);
 
   if (csr & MUSB_CSR0_SENTSTALL)
     {
-      usbtrace(TRACE_INTDECODE(STA206X_TRACEINTID_SENTSTALL), csr);
+      usbtrace(TRACE_INTDECODE(MUSBDEV_TRACEINTID_SENTSTALL), csr);
       csr0_put(0);                               /* clears SentStall */
       priv->ep0state   = EP0STATE_IDLE;
       priv->ep0ackpend = 0;
@@ -968,9 +933,9 @@ static void sta206x_ep0_interrupt(struct sta206x_usbdev_s *priv)
     {
       /* Host ended the control transfer early (or started a new one). */
 
-      usbtrace(TRACE_INTDECODE(STA206X_TRACEINTID_SETUPEND), csr);
+      usbtrace(TRACE_INTDECODE(MUSBDEV_TRACEINTID_SETUPEND), csr);
       csr0_put(MUSB_CSR0_SVDSETUPEND);
-      sta206x_req_cancel(ep0, -EPROTO);
+      musbdev_req_cancel(ep0, -EPROTO);
       priv->ep0state   = EP0STATE_IDLE;
       priv->ep0ackpend = 0;
       csr = csr0_get();
@@ -984,7 +949,7 @@ static void sta206x_ep0_interrupt(struct sta206x_usbdev_s *priv)
 
         if ((csr & MUSB_CSR0_TXPKTRDY) == 0)
           {
-            sta206x_ep0_send(priv);
+            musbdev_ep0_send(priv);
           }
 
         return;
@@ -1009,17 +974,17 @@ static void sta206x_ep0_interrupt(struct sta206x_usbdev_s *priv)
           {
             uint16_t wlength = GETUINT16(priv->ctrl.len);
 
-            count = sta206x_ep_getreg16(EP0, MUSB_EP_COUNT0) & 0x7f;
+            count = musbdev_ep_getreg16(EP0, MUSB_EP_COUNT0) & 0x7f;
             if (priv->ep0outlen + count > wlength)
               {
-                usbtrace(TRACE_DEVERROR(STA206X_TRACEERR_EP0OUTSIZE), count);
-                sta206x_fifo_drain(EP0, count);
+                usbtrace(TRACE_DEVERROR(MUSBDEV_TRACEERR_EP0OUTSIZE), count);
+                musbdev_fifo_drain(EP0, count);
                 priv->ep0ackpend = MUSB_CSR0_SVDRXPKTRDY;
-                sta206x_ep0_stall(priv);
+                musbdev_ep0_stall(priv);
                 return;
               }
 
-            sta206x_fifo_read(EP0, priv->ep0out + priv->ep0outlen, count);
+            musbdev_fifo_read(EP0, priv->ep0out + priv->ep0outlen, count);
             priv->ep0outlen += count;
 
             if (priv->ep0outlen >= wlength || count < EP0_MAXPACKET)
@@ -1027,7 +992,7 @@ static void sta206x_ep0_interrupt(struct sta206x_usbdev_s *priv)
                 /* Complete: the class decides; ack goes with its reply. */
 
                 priv->ep0ackpend = MUSB_CSR0_SVDRXPKTRDY;
-                sta206x_ep0_setup(priv);
+                musbdev_ep0_setup(priv);
               }
             else
               {
@@ -1041,7 +1006,7 @@ static void sta206x_ep0_interrupt(struct sta206x_usbdev_s *priv)
 
         /* Should not get here: the reply was not given yet. */
 
-        usbtrace(TRACE_DEVERROR(STA206X_TRACEERR_EP0BADSTATE), csr);
+        usbtrace(TRACE_DEVERROR(MUSBDEV_TRACEERR_EP0BADSTATE), csr);
         return;
 
       case EP0STATE_STALLED:
@@ -1058,21 +1023,21 @@ static void sta206x_ep0_interrupt(struct sta206x_usbdev_s *priv)
       return;
     }
 
-  count = sta206x_ep_getreg16(EP0, MUSB_EP_COUNT0) & 0x7f;
+  count = musbdev_ep_getreg16(EP0, MUSB_EP_COUNT0) & 0x7f;
   if (count != USB_SIZEOF_CTRLREQ)
     {
-      usbtrace(TRACE_DEVERROR(STA206X_TRACEERR_EP0BADSETUP), count);
-      sta206x_fifo_drain(EP0, count);
+      usbtrace(TRACE_DEVERROR(MUSBDEV_TRACEERR_EP0BADSETUP), count);
+      musbdev_fifo_drain(EP0, count);
       priv->ep0ackpend = MUSB_CSR0_SVDRXPKTRDY;
-      sta206x_ep0_stall(priv);
+      musbdev_ep0_stall(priv);
       return;
     }
 
-  sta206x_fifo_read(EP0, (uint8_t *)&priv->ctrl, USB_SIZEOF_CTRLREQ);
+  musbdev_fifo_read(EP0, (uint8_t *)&priv->ctrl, USB_SIZEOF_CTRLREQ);
 
   /* A new SETUP aborts whatever EP0 was doing. */
 
-  sta206x_req_cancel(ep0, -EPROTO);
+  musbdev_req_cancel(ep0, -EPROTO);
   ep0->stalled     = false;
   priv->ep0outlen  = 0;
   priv->ep0ackpend = MUSB_CSR0_SVDRXPKTRDY;
@@ -1081,20 +1046,20 @@ static void sta206x_ep0_interrupt(struct sta206x_usbdev_s *priv)
     {
       if (GETUINT16(priv->ctrl.len) > sizeof(priv->ep0out))
         {
-          usbtrace(TRACE_DEVERROR(STA206X_TRACEERR_EP0OUTSIZE),
+          usbtrace(TRACE_DEVERROR(MUSBDEV_TRACEERR_EP0OUTSIZE),
                    GETUINT16(priv->ctrl.len));
-          sta206x_ep0_stall(priv);
+          musbdev_ep0_stall(priv);
           return;
         }
 
       /* Receive the data stage first, then handle the request. */
 
-      sta206x_ep0_ack(priv, 0);
+      musbdev_ep0_ack(priv, 0);
       priv->ep0state = EP0STATE_OUTDATA;
       return;
     }
 
-  sta206x_ep0_setup(priv);
+  musbdev_ep0_setup(priv);
 }
 
 /****************************************************************************
@@ -1105,21 +1070,21 @@ static void sta206x_ep0_interrupt(struct sta206x_usbdev_s *priv)
  * with IRQs off and only when no packet is in the FIFO.
  */
 
-static void sta206x_ep_txstart(struct sta206x_ep_s *privep)
+static void musbdev_ep_txstart(struct musbdev_ep_s *privep)
 {
-  struct sta206x_req_s *privreq;
+  struct musbdev_req_s *privreq;
   uint8_t epno = privep->epno;
   size_t remaining;
   size_t n;
 
   while (privep->epstate == EPSTATE_IDLE && !privep->txbusy)
     {
-      privreq = sta206x_rqpeek(&privep->reqq);
+      privreq = musbdev_rqpeek(&privep->reqq);
       if (privreq == NULL)
         {
           if (privep->pending)
             {
-              sta206x_ep_stall(privep);
+              musbdev_ep_stall(privep);
             }
 
           return;
@@ -1141,7 +1106,7 @@ static void sta206x_ep_txstart(struct sta206x_ep_s *privep)
             {
               usbtrace(TRACE_COMPLETE(epno), privreq->req.xfrd);
               privep->txbusy = true;
-              sta206x_req_complete(privep, OK);
+              musbdev_req_complete(privep, OK);
               privep->txbusy = false;
               continue;
             }
@@ -1153,7 +1118,7 @@ static void sta206x_ep_txstart(struct sta206x_ep_s *privep)
         {
           n = remaining > privep->ep.maxpacket ? privep->ep.maxpacket :
                                                  remaining;
-          sta206x_fifo_write(epno, privreq->req.buf + privreq->req.xfrd, n);
+          musbdev_fifo_write(epno, privreq->req.buf + privreq->req.xfrd, n);
         }
 
       usbtrace(TRACE_WRITE(epno), n);
@@ -1163,14 +1128,14 @@ static void sta206x_ep_txstart(struct sta206x_ep_s *privep)
     }
 }
 
-static void sta206x_ep_tx_interrupt(struct sta206x_usbdev_s *priv, int epno)
+static void musbdev_ep_tx_interrupt(struct musbdev_s *priv, int epno)
 {
-  struct sta206x_ep_s *privep = &priv->eplist[EPIDX_IN(epno)];
-  struct sta206x_req_s *privreq;
+  struct musbdev_ep_s *privep = &priv->eplist[EPIDX_IN(epno)];
+  struct musbdev_req_s *privreq;
   uint16_t csr = txcsr_get(epno);
 
-  usbtrace(TRACE_INTDECODE(STA206X_TRACEINTID_EPTX), csr);
-  sta206x_evt(EVT_TX, ((uint32_t)epno << 16) | csr);
+  usbtrace(TRACE_INTDECODE(MUSBDEV_TRACEINTID_EPTX), csr);
+  musbdev_evt(EVT_TX, ((uint32_t)epno << 16) | csr);
 
   if (csr & (MUSB_TXCSR_SENTSTALL | MUSB_TXCSR_UNDERRUN))
     {
@@ -1183,7 +1148,7 @@ static void sta206x_ep_tx_interrupt(struct sta206x_usbdev_s *priv, int epno)
       return;
     }
 
-  privreq = sta206x_rqpeek(&privep->reqq);
+  privreq = musbdev_rqpeek(&privep->reqq);
   if (privreq != NULL)
     {
       privreq->req.xfrd += privreq->inflight;
@@ -1191,14 +1156,14 @@ static void sta206x_ep_tx_interrupt(struct sta206x_usbdev_s *priv, int epno)
     }
 
   privep->epstate = EPSTATE_IDLE;
-  sta206x_ep_txstart(privep);
+  musbdev_ep_txstart(privep);
 }
 
 /* OUT: move a waiting packet into the head request.  IRQs off. */
 
-static void sta206x_ep_rxpoll(struct sta206x_ep_s *privep)
+static void musbdev_ep_rxpoll(struct musbdev_ep_s *privep)
 {
-  struct sta206x_req_s *privreq;
+  struct musbdev_req_s *privreq;
   uint8_t epno = privep->epno;
   uint16_t csr;
   size_t room;
@@ -1219,7 +1184,7 @@ static void sta206x_ep_rxpoll(struct sta206x_ep_s *privep)
           return;
         }
 
-      privreq = sta206x_rqpeek(&privep->reqq);
+      privreq = musbdev_rqpeek(&privep->reqq);
       if (privreq == NULL)
         {
           /* Leave the packet in the FIFO; the host is NAKed until a read
@@ -1231,17 +1196,17 @@ static void sta206x_ep_rxpoll(struct sta206x_ep_s *privep)
         }
 
       privep->rxwait = false;
-      count = sta206x_ep_getreg16(epno, MUSB_EP_RXCOUNT) & 0x1fff;
+      count = musbdev_ep_getreg16(epno, MUSB_EP_RXCOUNT) & 0x1fff;
       room  = privreq->req.len - privreq->req.xfrd;
       n     = count > room ? room : count;
 
       usbtrace(TRACE_READ(epno), count);
-      sta206x_evt(EVT_RX, ((uint32_t)epno << 16) | count);
-      sta206x_fifo_read(epno, privreq->req.buf + privreq->req.xfrd, n);
+      musbdev_evt(EVT_RX, ((uint32_t)epno << 16) | count);
+      musbdev_fifo_read(epno, privreq->req.buf + privreq->req.xfrd, n);
       if (n < count)
         {
-          usbtrace(TRACE_DEVERROR(STA206X_TRACEERR_RXOVERFLOW), count - n);
-          sta206x_fifo_drain(epno, count - n);
+          usbtrace(TRACE_DEVERROR(MUSBDEV_TRACEERR_RXOVERFLOW), count - n);
+          musbdev_fifo_drain(epno, count - n);
         }
 
       privreq->req.xfrd += n;
@@ -1258,17 +1223,17 @@ static void sta206x_ep_rxpoll(struct sta206x_ep_s *privep)
           privreq->req.len - privreq->req.xfrd < privep->ep.maxpacket)
         {
           usbtrace(TRACE_COMPLETE(epno), privreq->req.xfrd);
-          sta206x_req_complete(privep, n < count ? -EOVERFLOW : OK);
+          musbdev_req_complete(privep, n < count ? -EOVERFLOW : OK);
         }
     }
 }
 
-static void sta206x_ep_rx_interrupt(struct sta206x_usbdev_s *priv, int epno)
+static void musbdev_ep_rx_interrupt(struct musbdev_s *priv, int epno)
 {
-  struct sta206x_ep_s *privep = &priv->eplist[EPIDX_OUT(epno)];
+  struct musbdev_ep_s *privep = &priv->eplist[EPIDX_OUT(epno)];
   uint16_t csr = rxcsr_get(epno);
 
-  usbtrace(TRACE_INTDECODE(STA206X_TRACEINTID_EPRX), csr);
+  usbtrace(TRACE_INTDECODE(MUSBDEV_TRACEINTID_EPRX), csr);
 
   if (csr & MUSB_RXCSR_SENTSTALL)
     {
@@ -1277,7 +1242,7 @@ static void sta206x_ep_rx_interrupt(struct sta206x_usbdev_s *priv, int epno)
 
   if (privep->epstate == EPSTATE_IDLE)
     {
-      sta206x_ep_rxpoll(privep);
+      musbdev_ep_rxpoll(privep);
     }
 }
 
@@ -1285,22 +1250,22 @@ static void sta206x_ep_rx_interrupt(struct sta206x_usbdev_s *priv, int epno)
  * Endpoint operations
  ****************************************************************************/
 
-static int sta206x_ep_stall(struct sta206x_ep_s *privep)
+static int musbdev_ep_stall(struct musbdev_ep_s *privep)
 {
   irqstate_t flags = up_irq_save();
   uint8_t epno = privep->epno;
 
   if (epno == EP0)
     {
-      sta206x_ep0_stall(privep->dev);
+      musbdev_ep0_stall(privep->dev);
     }
   else if (privep->epstate != EPSTATE_DISABLED)
     {
       usbtrace(TRACE_EPSTALL, epno);
-      sta206x_evt(EVT_EPSTALL, ((uint32_t)privep->in << 4) | epno);
+      musbdev_evt(EVT_EPSTALL, ((uint32_t)privep->in << 4) | epno);
       if (privep->in)
         {
-          sta206x_req_cancel(privep, -EPERM);
+          musbdev_req_cancel(privep, -EPERM);
           txcsr_mod(epno, 0, MUSB_TXCSR_SENDSTALL);
         }
       else
@@ -1317,7 +1282,7 @@ static int sta206x_ep_stall(struct sta206x_ep_s *privep)
   return OK;
 }
 
-static int sta206x_ep_resume(struct sta206x_ep_s *privep)
+static int musbdev_ep_resume(struct musbdev_ep_s *privep)
 {
   irqstate_t flags = up_irq_save();
   uint8_t epno = privep->epno;
@@ -1348,11 +1313,11 @@ static int sta206x_ep_resume(struct sta206x_ep_s *privep)
 
       if (privep->in)
         {
-          sta206x_ep_txstart(privep);
+          musbdev_ep_txstart(privep);
         }
       else
         {
-          sta206x_ep_rxpoll(privep);
+          musbdev_ep_rxpoll(privep);
         }
     }
 
@@ -1360,11 +1325,11 @@ static int sta206x_ep_resume(struct sta206x_ep_s *privep)
   return OK;
 }
 
-static int sta206x_ep_configure(struct usbdev_ep_s *ep,
+static int musbdev_ep_configure(struct usbdev_ep_s *ep,
                                const struct usb_epdesc_s *desc, bool last)
 {
-  struct sta206x_ep_s *privep = (struct sta206x_ep_s *)ep;
-  struct sta206x_usbdev_s *priv = privep->dev;
+  struct musbdev_ep_s *privep = (struct musbdev_ep_s *)ep;
+  struct musbdev_s *priv = privep->dev;
   uint16_t maxpacket = GETUINT16(desc->mxpacketsize);
   uint8_t  eptype = desc->attr & USB_EP_ATTR_XFERTYPE_MASK;
   uint8_t  epno = USB_EPNO(desc->addr);
@@ -1375,26 +1340,26 @@ static int sta206x_ep_configure(struct usbdev_ep_s *ep,
   uinfo("EP%d %s type=%d maxpacket=%u\n", epno, in ? "IN" : "OUT",
         eptype, maxpacket);
 
-  if (epno == EP0 || epno >= STA206X_NEPNUM || epno != privep->epno ||
+  if (epno == EP0 || epno >= MUSBDEV_NEPNUM || epno != privep->epno ||
       in != privep->in)
     {
-      usbtrace(TRACE_DEVERROR(STA206X_TRACEERR_BADEPNO), epno);
+      usbtrace(TRACE_DEVERROR(MUSBDEV_TRACEERR_BADEPNO), epno);
       return -EINVAL;
     }
 
-  if (maxpacket == 0 || maxpacket > FIFO_MAX(epno))
+  if (maxpacket == 0 || maxpacket > MUSBDEV_FIFO_MAX(epno))
     {
-      usbtrace(TRACE_DEVERROR(STA206X_TRACEERR_BADMAXPACKET), maxpacket);
+      usbtrace(TRACE_DEVERROR(MUSBDEV_TRACEERR_BADMAXPACKET), maxpacket);
       return -EINVAL;
     }
 
   if (eptype == USB_EP_ATTR_XFER_CONTROL)
     {
-      usbtrace(TRACE_DEVERROR(STA206X_TRACEERR_BADEPTYPE), eptype);
+      usbtrace(TRACE_DEVERROR(MUSBDEV_TRACEERR_BADEPTYPE), eptype);
       return -EINVAL;
     }
 
-  sta206x_evt(EVT_CONFIGURE, ((uint32_t)in << 20) | ((uint32_t)epno << 16) |
+  musbdev_evt(EVT_CONFIGURE, ((uint32_t)in << 20) | ((uint32_t)epno << 16) |
              maxpacket);
   flags = up_irq_save();
 
@@ -1410,7 +1375,10 @@ static int sta206x_ep_configure(struct usbdev_ep_s *ep,
     {
       uint16_t csr = MUSB_TXCSR_MODE | MUSB_TXCSR_CLRDATATOG;
 
-      sta206x_ep_putreg16(epno, MUSB_EP_TXMAXP, maxpacket);
+#ifdef MUSBDEV_DYNFIFO
+      musbdev_ep_fifoconfig(epno, true, FIFO_ADDR_IN(epno), FIFO_SLOT);
+#endif
+      musbdev_ep_putreg16(epno, MUSB_EP_TXMAXP, maxpacket);
       if (txcsr_get(epno) & MUSB_TXCSR_FIFONOTEMPTY)
         {
           csr |= MUSB_TXCSR_FLUSHFIFO;
@@ -1421,14 +1389,17 @@ static int sta206x_ep_configure(struct usbdev_ep_s *ep,
           csr |= MUSB_TXCSR_ISO;
         }
 
-      sta206x_ep_putreg16(epno, MUSB_EP_TXCSR, csr);
+      musbdev_ep_putreg16(epno, MUSB_EP_TXCSR, csr);
       usb_putreg16(usb_getreg16(MUSB_INTRTXE) | (1 << epno), MUSB_INTRTXE);
     }
   else
     {
       uint16_t csr = MUSB_RXCSR_CLRDATATOG;
 
-      sta206x_ep_putreg16(epno, MUSB_EP_RXMAXP, maxpacket);
+#ifdef MUSBDEV_DYNFIFO
+      musbdev_ep_fifoconfig(epno, false, FIFO_ADDR_OUT(epno), FIFO_SLOT);
+#endif
+      musbdev_ep_putreg16(epno, MUSB_EP_RXMAXP, maxpacket);
       if (rxcsr_get(epno) & MUSB_RXCSR_RXPKTRDY)
         {
           csr |= MUSB_RXCSR_FLUSHFIFO;
@@ -1439,7 +1410,7 @@ static int sta206x_ep_configure(struct usbdev_ep_s *ep,
           csr |= MUSB_RXCSR_ISO;
         }
 
-      sta206x_ep_putreg16(epno, MUSB_EP_RXCSR, csr);
+      musbdev_ep_putreg16(epno, MUSB_EP_RXCSR, csr);
       usb_putreg16(usb_getreg16(MUSB_INTRRXE) | (1 << epno), MUSB_INTRRXE);
     }
 
@@ -1448,14 +1419,14 @@ static int sta206x_ep_configure(struct usbdev_ep_s *ep,
   if (last)
     {
       priv->devstate = DEVSTATE_CONFIGURED;
-      sta206x_fbdbg(26, 0x07e0);                  /* green: configured */
+      musbdev_fbdbg(26, 0x07e0);                  /* green: configured */
     }
 
   up_irq_restore(flags);
   return OK;
 }
 
-static void sta206x_ep_reset(struct sta206x_ep_s *privep)
+static void musbdev_ep_reset(struct musbdev_ep_s *privep)
 {
   uint8_t epno = privep->epno;
 
@@ -1467,11 +1438,11 @@ static void sta206x_ep_reset(struct sta206x_ep_s *privep)
                        MUSB_INTRTXE);
           if (txcsr_get(epno) & MUSB_TXCSR_FIFONOTEMPTY)
             {
-              sta206x_ep_putreg16(epno, MUSB_EP_TXCSR,
+              musbdev_ep_putreg16(epno, MUSB_EP_TXCSR,
                                  MUSB_TXCSR_FLUSHFIFO);
             }
 
-          sta206x_ep_putreg16(epno, MUSB_EP_TXCSR, 0);
+          musbdev_ep_putreg16(epno, MUSB_EP_TXCSR, 0);
         }
       else
         {
@@ -1479,17 +1450,17 @@ static void sta206x_ep_reset(struct sta206x_ep_s *privep)
                        MUSB_INTRRXE);
           if (rxcsr_get(epno) & MUSB_RXCSR_RXPKTRDY)
             {
-              sta206x_ep_putreg16(epno, MUSB_EP_RXCSR,
+              musbdev_ep_putreg16(epno, MUSB_EP_RXCSR,
                                  MUSB_RXCSR_FLUSHFIFO);
             }
 
-          sta206x_ep_putreg16(epno, MUSB_EP_RXCSR, 0);
+          musbdev_ep_putreg16(epno, MUSB_EP_RXCSR, 0);
         }
 
       privep->epstate = EPSTATE_DISABLED;
     }
 
-  sta206x_req_cancel(privep, -ESHUTDOWN);
+  musbdev_req_cancel(privep, -ESHUTDOWN);
 
   privep->stalled = false;
   privep->pending = false;
@@ -1498,57 +1469,57 @@ static void sta206x_ep_reset(struct sta206x_ep_s *privep)
   privep->rxwait  = false;
 }
 
-static int sta206x_ep_disable(struct usbdev_ep_s *ep)
+static int musbdev_ep_disable(struct usbdev_ep_s *ep)
 {
-  struct sta206x_ep_s *privep = (struct sta206x_ep_s *)ep;
+  struct musbdev_ep_s *privep = (struct musbdev_ep_s *)ep;
   irqstate_t flags;
 
   usbtrace(TRACE_EPDISABLE, privep->epno);
 
   flags = up_irq_save();
-  sta206x_ep_reset(privep);
+  musbdev_ep_reset(privep);
   up_irq_restore(flags);
   return OK;
 }
 
-static struct usbdev_req_s *sta206x_ep_allocreq(struct usbdev_ep_s *ep)
+static struct usbdev_req_s *musbdev_ep_allocreq(struct usbdev_ep_s *ep)
 {
-  struct sta206x_req_s *privreq;
+  struct musbdev_req_s *privreq;
 
-  privreq = kmm_zalloc(sizeof(struct sta206x_req_s));
+  privreq = kmm_zalloc(sizeof(struct musbdev_req_s));
   if (privreq == NULL)
     {
-      usbtrace(TRACE_DEVERROR(STA206X_TRACEERR_ALLOCFAIL), 0);
+      usbtrace(TRACE_DEVERROR(MUSBDEV_TRACEERR_ALLOCFAIL), 0);
       return NULL;
     }
 
   return &privreq->req;
 }
 
-static void sta206x_ep_freereq(struct usbdev_ep_s *ep,
+static void musbdev_ep_freereq(struct usbdev_ep_s *ep,
                               struct usbdev_req_s *req)
 {
   kmm_free(req);
 }
 
 #ifdef CONFIG_USBDEV_DMA
-static void *sta206x_ep_allocbuffer(struct usbdev_ep_s *ep, uint16_t nbytes)
+static void *musbdev_ep_allocbuffer(struct usbdev_ep_s *ep, uint16_t nbytes)
 {
   return kmm_malloc(nbytes);
 }
 
-static void sta206x_ep_freebuffer(struct usbdev_ep_s *ep, void *buf)
+static void musbdev_ep_freebuffer(struct usbdev_ep_s *ep, void *buf)
 {
   kmm_free(buf);
 }
 #endif
 
-static int sta206x_ep_submit(struct usbdev_ep_s *ep,
+static int musbdev_ep_submit(struct usbdev_ep_s *ep,
                             struct usbdev_req_s *req)
 {
-  struct sta206x_req_s *privreq = (struct sta206x_req_s *)req;
-  struct sta206x_ep_s *privep = (struct sta206x_ep_s *)ep;
-  struct sta206x_usbdev_s *priv = privep->dev;
+  struct musbdev_req_s *privreq = (struct musbdev_req_s *)req;
+  struct musbdev_ep_s *privep = (struct musbdev_ep_s *)ep;
+  struct musbdev_s *priv = privep->dev;
   irqstate_t flags;
   int ret = OK;
 
@@ -1570,11 +1541,11 @@ static int sta206x_ep_submit(struct usbdev_ep_s *ep,
     {
       /* Reply to the SETUP being handled. */
 
-      sta206x_evt(EVT_EP0SUBMIT, req->len);
+      musbdev_evt(EVT_EP0SUBMIT, req->len);
 
       if (priv->ep0state != EP0STATE_WAITREQ)
         {
-          usbtrace(TRACE_DEVERROR(STA206X_TRACEERR_EP0BADSTATE),
+          usbtrace(TRACE_DEVERROR(MUSBDEV_TRACEERR_EP0BADSTATE),
                    priv->ep0state);
           ret = -EBUSY;
         }
@@ -1586,16 +1557,16 @@ static int sta206x_ep_submit(struct usbdev_ep_s *ep,
               req->len = GETUINT16(priv->ctrl.len);
             }
 
-          sta206x_req_enqueue(&privep->reqq, privreq);
+          musbdev_req_enqueue(&privep->reqq, privreq);
           usbtrace(TRACE_INREQQUEUED(EP0), req->len);
-          sta206x_ep0_ack(priv, 0);               /* ServicedRxPktRdy */
-          sta206x_ep0_send(priv);
+          musbdev_ep0_ack(priv, 0);               /* ServicedRxPktRdy */
+          musbdev_ep0_send(priv);
         }
       else
         {
           /* OUT or no data stage: the request only acknowledges. */
 
-          sta206x_ep0_status(priv);
+          musbdev_ep0_status(priv);
           req->result = OK;
           req->callback(ep, req);
         }
@@ -1606,21 +1577,21 @@ static int sta206x_ep_submit(struct usbdev_ep_s *ep,
     }
   else if (privep->in)
     {
-      sta206x_req_enqueue(&privep->reqq, privreq);
+      musbdev_req_enqueue(&privep->reqq, privreq);
       usbtrace(TRACE_INREQQUEUED(privep->epno), req->len);
       if (privep->epstate == EPSTATE_IDLE && !privep->stalled &&
           !privep->pending)
         {
-          sta206x_ep_txstart(privep);
+          musbdev_ep_txstart(privep);
         }
     }
   else
     {
-      sta206x_req_enqueue(&privep->reqq, privreq);
+      musbdev_req_enqueue(&privep->reqq, privreq);
       usbtrace(TRACE_OUTREQQUEUED(privep->epno), req->len);
       if (privep->epstate == EPSTATE_IDLE)
         {
-          sta206x_ep_rxpoll(privep);
+          musbdev_ep_rxpoll(privep);
         }
     }
 
@@ -1628,12 +1599,12 @@ static int sta206x_ep_submit(struct usbdev_ep_s *ep,
   return ret;
 }
 
-static int sta206x_ep_cancel(struct usbdev_ep_s *ep, struct usbdev_req_s *req)
+static int musbdev_ep_cancel(struct usbdev_ep_s *ep, struct usbdev_req_s *req)
 {
-  struct sta206x_ep_s *privep = (struct sta206x_ep_s *)ep;
-  struct sta206x_req_s *privreq = (struct sta206x_req_s *)req;
-  struct sta206x_req_s *prev = NULL;
-  struct sta206x_req_s *cur;
+  struct musbdev_ep_s *privep = (struct musbdev_ep_s *)ep;
+  struct musbdev_req_s *privreq = (struct musbdev_req_s *)req;
+  struct musbdev_req_s *prev = NULL;
+  struct musbdev_req_s *cur;
   irqstate_t flags;
 
   usbtrace(TRACE_EPCANCEL, privep->epno);
@@ -1679,21 +1650,21 @@ static int sta206x_ep_cancel(struct usbdev_ep_s *ep, struct usbdev_req_s *req)
   return OK;
 }
 
-static int sta206x_ep_stallresume(struct usbdev_ep_s *ep, bool resume)
+static int musbdev_ep_stallresume(struct usbdev_ep_s *ep, bool resume)
 {
-  struct sta206x_ep_s *privep = (struct sta206x_ep_s *)ep;
+  struct musbdev_ep_s *privep = (struct musbdev_ep_s *)ep;
   irqstate_t flags;
 
   if (resume)
     {
-      return sta206x_ep_resume(privep);
+      return musbdev_ep_resume(privep);
     }
 
   /* An IN endpoint with queued data stalls after the queue drained. */
 
   flags = up_irq_save();
   if (privep->epno != EP0 && privep->in &&
-      !sta206x_rqempty(&privep->reqq))
+      !musbdev_rqempty(&privep->reqq))
     {
       privep->pending = true;
       up_irq_restore(flags);
@@ -1701,27 +1672,27 @@ static int sta206x_ep_stallresume(struct usbdev_ep_s *ep, bool resume)
     }
 
   up_irq_restore(flags);
-  return sta206x_ep_stall(privep);
+  return musbdev_ep_stall(privep);
 }
 
 /****************************************************************************
  * Device operations
  ****************************************************************************/
 
-static struct usbdev_ep_s *sta206x_allocep(struct usbdev_s *dev,
+static struct usbdev_ep_s *musbdev_allocep(struct usbdev_s *dev,
                                           uint8_t epno, bool in,
                                           uint8_t eptype)
 {
-  struct sta206x_usbdev_s *priv = (struct sta206x_usbdev_s *)dev;
+  struct musbdev_s *priv = (struct musbdev_s *)dev;
   irqstate_t flags;
   int first;
   int last;
   int idx;
 
   epno = USB_EPNO(epno);
-  if (epno >= STA206X_NEPNUM)
+  if (epno >= MUSBDEV_NEPNUM)
     {
-      usbtrace(TRACE_DEVERROR(STA206X_TRACEERR_BADEPNO), epno);
+      usbtrace(TRACE_DEVERROR(MUSBDEV_TRACEERR_BADEPNO), epno);
       return NULL;
     }
 
@@ -1732,8 +1703,8 @@ static struct usbdev_ep_s *sta206x_allocep(struct usbdev_s *dev,
   else
     {
       first = in ? EPIDX_IN(1) : EPIDX_OUT(1);
-      last  = in ? EPIDX_IN(STA206X_NEPNUM - 1) :
-                   EPIDX_OUT(STA206X_NEPNUM - 1);
+      last  = in ? EPIDX_IN(MUSBDEV_NEPNUM - 1) :
+                   EPIDX_OUT(MUSBDEV_NEPNUM - 1);
     }
 
   flags = up_irq_save();
@@ -1748,18 +1719,18 @@ static struct usbdev_ep_s *sta206x_allocep(struct usbdev_s *dev,
     }
 
   up_irq_restore(flags);
-  usbtrace(TRACE_DEVERROR(STA206X_TRACEERR_BADEPNO), epno);
+  usbtrace(TRACE_DEVERROR(MUSBDEV_TRACEERR_BADEPNO), epno);
   return NULL;
 }
 
-static void sta206x_freeep(struct usbdev_s *dev, struct usbdev_ep_s *ep)
+static void musbdev_freeep(struct usbdev_s *dev, struct usbdev_ep_s *ep)
 {
-  struct sta206x_usbdev_s *priv = (struct sta206x_usbdev_s *)dev;
-  struct sta206x_ep_s *privep = (struct sta206x_ep_s *)ep;
+  struct musbdev_s *priv = (struct musbdev_s *)dev;
+  struct musbdev_ep_s *privep = (struct musbdev_ep_s *)ep;
   int idx = privep - priv->eplist;
   irqstate_t flags;
 
-  if (idx > 0 && idx < STA206X_NEPLIST)
+  if (idx > 0 && idx < MUSBDEV_NEPLIST)
     {
       flags = up_irq_save();
       priv->epavail |= 1 << idx;
@@ -1767,14 +1738,14 @@ static void sta206x_freeep(struct usbdev_s *dev, struct usbdev_ep_s *ep)
     }
 }
 
-static int sta206x_getframe(struct usbdev_s *dev)
+static int musbdev_getframe(struct usbdev_s *dev)
 {
   return usb_getreg16(MUSB_FRAME) & 0x7ff;
 }
 
-static int sta206x_wakeup(struct usbdev_s *dev)
+static int musbdev_wakeup(struct usbdev_s *dev)
 {
-  struct sta206x_usbdev_s *priv = (struct sta206x_usbdev_s *)dev;
+  struct musbdev_s *priv = (struct musbdev_s *)dev;
   irqstate_t flags = up_irq_save();
   uint8_t power;
 
@@ -1795,23 +1766,23 @@ static int sta206x_wakeup(struct usbdev_s *dev)
   return OK;
 }
 
-static int sta206x_selfpowered(struct usbdev_s *dev, bool selfpowered)
+static int musbdev_selfpowered(struct usbdev_s *dev, bool selfpowered)
 {
-  struct sta206x_usbdev_s *priv = (struct sta206x_usbdev_s *)dev;
+  struct musbdev_s *priv = (struct musbdev_s *)dev;
 
   usbtrace(TRACE_DEVSELFPOWERED, (uint16_t)selfpowered);
   priv->selfpowered = selfpowered;
   return OK;
 }
 
-static int sta206x_pullup(struct usbdev_s *dev, bool enable)
+static int musbdev_pullup(struct usbdev_s *dev, bool enable)
 {
-  struct sta206x_usbdev_s *priv = (struct sta206x_usbdev_s *)dev;
+  struct musbdev_s *priv = (struct musbdev_s *)dev;
   irqstate_t flags;
   uint8_t power;
 
   usbtrace(TRACE_DEVPULLUP, (uint16_t)enable);
-  sta206x_evt(EVT_PULLUP, enable);
+  musbdev_evt(EVT_PULLUP, enable);
 
   if (enable)
     {
@@ -1826,8 +1797,8 @@ static int sta206x_pullup(struct usbdev_s *dev, bool enable)
 
       if (!up_interrupt_context())
         {
-          sta206x_wait_since(priv->disc_t0,
-                            CONFIG_STA206X_USBDEV_DISCONNECT_MS);
+          musbdev_wait_since(priv->disc_t0,
+                            MUSBDEV_DISCONNECT_MS);
         }
 
       flags = up_irq_save();
@@ -1835,7 +1806,7 @@ static int sta206x_pullup(struct usbdev_s *dev, bool enable)
       power &= ~(MUSB_POWER_HSENAB | MUSB_POWER_RESUME |
                  MUSB_POWER_RESET | MUSB_POWER_ENSUSPEND);
       usb_putreg8(power | MUSB_POWER_SOFTCONN, MUSB_POWER);
-      sta206x_fbdbg(23, 0x07e0);                  /* green: D+ pull-up on */
+      musbdev_fbdbg(23, 0x07e0);                  /* green: D+ pull-up on */
       priv->softconn = true;
       up_irq_restore(flags);
     }
@@ -1845,7 +1816,7 @@ static int sta206x_pullup(struct usbdev_s *dev, bool enable)
       usb_putreg8(usb_getreg8(MUSB_POWER) & ~MUSB_POWER_SOFTCONN,
                   MUSB_POWER);
       priv->softconn = false;
-      priv->disc_t0  = sta206x_now();
+      priv->disc_t0  = musbdev_now();
       up_irq_restore(flags);
     }
 
@@ -1858,7 +1829,7 @@ static int sta206x_pullup(struct usbdev_s *dev, bool enable)
 
 /* true if the host had addressed/configured us (also while suspended) */
 
-static bool sta206x_wasattached(struct sta206x_usbdev_s *priv)
+static bool musbdev_wasattached(struct musbdev_s *priv)
 {
   return priv->devstate >= DEVSTATE_ADDRESSED ||
          (priv->devstate == DEVSTATE_SUSPENDED &&
@@ -1867,15 +1838,15 @@ static bool sta206x_wasattached(struct sta206x_usbdev_s *priv)
 
 /* Bring all endpoints back to the post-reset state.  IRQs off. */
 
-static void sta206x_usbreset(struct sta206x_usbdev_s *priv)
+static void musbdev_usbreset(struct musbdev_s *priv)
 {
   int idx;
 
   /* Abort EP0 and all data endpoints */
 
-  for (idx = 0; idx < STA206X_NEPLIST; idx++)
+  for (idx = 0; idx < MUSBDEV_NEPLIST; idx++)
     {
-      sta206x_ep_reset(&priv->eplist[idx]);
+      musbdev_ep_reset(&priv->eplist[idx]);
     }
 
   usb_putreg8(0, MUSB_FADDR);
@@ -1900,9 +1871,9 @@ static void sta206x_usbreset(struct sta206x_usbdev_s *priv)
               MUSB_INTR_DISCONNECT, MUSB_INTRUSBE);
 }
 
-static int sta206x_usb_interrupt(int irq, void *context, void *arg)
+static int musbdev_usb_interrupt(int irq, void *context, void *arg)
 {
-  struct sta206x_usbdev_s *priv = (struct sta206x_usbdev_s *)arg;
+  struct musbdev_s *priv = (struct musbdev_s *)arg;
   uint8_t  usb;
   uint16_t tx;
   uint16_t rx;
@@ -1916,8 +1887,8 @@ static int sta206x_usb_interrupt(int irq, void *context, void *arg)
   tx  = usb_getreg16(MUSB_INTRTX);
   rx  = usb_getreg16(MUSB_INTRRX);
 
-  usbtrace(TRACE_INTENTRY(STA206X_TRACEINTID_INTERRUPT), usb);
-  sta206x_evt(EVT_IRQ, ((uint32_t)usb << 16) | ((tx & 0xff) << 8) |
+  usbtrace(TRACE_INTENTRY(MUSBDEV_TRACEINTID_INTERRUPT), usb);
+  musbdev_evt(EVT_IRQ, ((uint32_t)usb << 16) | ((tx & 0xff) << 8) |
              (rx & 0xff));
 
   /* Storm guard: more than 20000 interrupts within one second means the
@@ -1928,47 +1899,47 @@ static int sta206x_usb_interrupt(int irq, void *context, void *arg)
   {
     static uint32_t t0;
     static uint32_t n;
-    uint32_t now = sta206x_now();
+    uint32_t now = musbdev_now();
 
-    if ((uint32_t)(now - t0) > STA206X_NOW_HZ)
+    if ((uint32_t)(now - t0) > MUSBDEV_NOW_HZ)
       {
         t0 = now;
         n  = 0;
       }
     else if (++n > 20000)
       {
-        up_disable_irq(STA206X_IRQ_USB);
-        sta206x_evt(EVT_STORM, usb);
+        up_disable_irq(MUSBDEV_IRQ);
+        musbdev_evt(EVT_STORM, usb);
         return OK;
       }
   }
 
   if (usb & MUSB_INTR_RESET)
     {
-      usbtrace(TRACE_INTDECODE(STA206X_TRACEINTID_RESET), 0);
-      sta206x_evt(EVT_RESET, usb_getreg8(MUSB_POWER));
+      usbtrace(TRACE_INTDECODE(MUSBDEV_TRACEINTID_RESET), 0);
+      musbdev_evt(EVT_RESET, usb_getreg8(MUSB_POWER));
       {
         static int nrst;
-        sta206x_fbdbg(24, (++nrst & 1) ? 0xf81f : 0x001f); /* bus reset */
+        musbdev_fbdbg(24, (++nrst & 1) ? 0xf81f : 0x001f); /* bus reset */
       }
 
-      if (priv->driver != NULL && sta206x_wasattached(priv))
+      if (priv->driver != NULL && musbdev_wasattached(priv))
         {
           CLASS_DISCONNECT(priv->driver, &priv->usbdev);
         }
 
-      sta206x_usbreset(priv);
+      musbdev_usbreset(priv);
 
       /* Everything else latched before the reset is stale. */
 
-      usbtrace(TRACE_INTEXIT(STA206X_TRACEINTID_INTERRUPT), usb);
+      usbtrace(TRACE_INTEXIT(MUSBDEV_TRACEINTID_INTERRUPT), usb);
       return OK;
     }
 
   if (usb & MUSB_INTR_RESUME)
     {
-      usbtrace(TRACE_INTDECODE(STA206X_TRACEINTID_RESUME), 0);
-      sta206x_evt(EVT_RESUME, priv->devstate);
+      usbtrace(TRACE_INTDECODE(MUSBDEV_TRACEINTID_RESUME), 0);
+      musbdev_evt(EVT_RESUME, priv->devstate);
       if (priv->devstate == DEVSTATE_SUSPENDED)
         {
           priv->devstate = priv->prevstate;
@@ -1981,28 +1952,28 @@ static int sta206x_usb_interrupt(int irq, void *context, void *arg)
 
   if (tx & 1)
     {
-      sta206x_ep0_interrupt(priv);
+      musbdev_ep0_interrupt(priv);
     }
 
-  for (epno = 1; epno < STA206X_NEPNUM; epno++)
+  for (epno = 1; epno < MUSBDEV_NEPNUM; epno++)
     {
       if ((tx & (1 << epno)) &&
           priv->eplist[EPIDX_IN(epno)].epstate != EPSTATE_DISABLED)
         {
-          sta206x_ep_tx_interrupt(priv, epno);
+          musbdev_ep_tx_interrupt(priv, epno);
         }
 
       if ((rx & (1 << epno)) &&
           priv->eplist[EPIDX_OUT(epno)].epstate != EPSTATE_DISABLED)
         {
-          sta206x_ep_rx_interrupt(priv, epno);
+          musbdev_ep_rx_interrupt(priv, epno);
         }
     }
 
   if (usb & MUSB_INTR_SUSPEND)
     {
-      usbtrace(TRACE_INTDECODE(STA206X_TRACEINTID_SUSPEND), 0);
-      sta206x_evt(EVT_SUSPEND, priv->devstate);
+      usbtrace(TRACE_INTDECODE(MUSBDEV_TRACEINTID_SUSPEND), 0);
+      musbdev_evt(EVT_SUSPEND, priv->devstate);
       if (priv->devstate != DEVSTATE_SUSPENDED &&
           priv->devstate >= DEVSTATE_DEFAULT)
         {
@@ -2017,18 +1988,18 @@ static int sta206x_usb_interrupt(int irq, void *context, void *arg)
 
   if (usb & MUSB_INTR_DISCONNECT)
     {
-      usbtrace(TRACE_INTDECODE(STA206X_TRACEINTID_DISCONNECT), 0);
-      sta206x_evt(EVT_DISCONNECT, priv->devstate);
-      if (priv->driver != NULL && sta206x_wasattached(priv))
+      usbtrace(TRACE_INTDECODE(MUSBDEV_TRACEINTID_DISCONNECT), 0);
+      musbdev_evt(EVT_DISCONNECT, priv->devstate);
+      if (priv->driver != NULL && musbdev_wasattached(priv))
         {
           CLASS_DISCONNECT(priv->driver, &priv->usbdev);
         }
 
-      sta206x_usbreset(priv);
+      musbdev_usbreset(priv);
       priv->devstate = DEVSTATE_POWERED;
     }
 
-  usbtrace(TRACE_INTEXIT(STA206X_TRACEINTID_INTERRUPT), usb);
+  usbtrace(TRACE_INTEXIT(MUSBDEV_TRACEINTID_INTERRUPT), usb);
   return OK;
 }
 
@@ -2036,7 +2007,7 @@ static int sta206x_usb_interrupt(int irq, void *context, void *arg)
  * Initialization
  ****************************************************************************/
 
-static void sta206x_sw_setup(struct sta206x_usbdev_s *priv)
+static void musbdev_sw_setup(struct musbdev_s *priv)
 {
   int idx;
 
@@ -2046,11 +2017,11 @@ static void sta206x_sw_setup(struct sta206x_usbdev_s *priv)
   priv->usbdev.speed = USB_SPEED_UNKNOWN;
   priv->devstate     = DEVSTATE_POWERED;
   priv->prevstate    = DEVSTATE_POWERED;
-  priv->epavail      = ((1 << STA206X_NEPLIST) - 1) & ~1;
+  priv->epavail      = ((1 << MUSBDEV_NEPLIST) - 1) & ~1;
 
-  for (idx = 0; idx < STA206X_NEPLIST; idx++)
+  for (idx = 0; idx < MUSBDEV_NEPLIST; idx++)
     {
-      struct sta206x_ep_s *privep = &priv->eplist[idx];
+      struct musbdev_ep_s *privep = &priv->eplist[idx];
 
       privep->ep.ops = &g_epops;
       privep->dev    = priv;
@@ -2065,13 +2036,13 @@ static void sta206x_sw_setup(struct sta206x_usbdev_s *priv)
         {
           privep->epno = idx;
           privep->in   = false;
-          privep->ep.maxpacket = FIFO_MAX(privep->epno);
+          privep->ep.maxpacket = MUSBDEV_FIFO_MAX(privep->epno);
         }
       else
         {
-          privep->epno = idx - (STA206X_NEPNUM - 1);
+          privep->epno = idx - (MUSBDEV_NEPNUM - 1);
           privep->in   = true;
-          privep->ep.maxpacket = FIFO_MAX(privep->epno);
+          privep->ep.maxpacket = MUSBDEV_FIFO_MAX(privep->epno);
         }
 
       privep->ep.eplog = privep->in ? (USB_DIR_IN | privep->epno) :
@@ -2079,24 +2050,24 @@ static void sta206x_sw_setup(struct sta206x_usbdev_s *priv)
     }
 }
 
-/* Take the controller away from the m5 monitor: soft-disconnect and
+/* Take the controller away from the boot monitor: soft-disconnect and
  * put every endpoint/FIFO back into a clean state.  The USB IRQ stays disabled
  * until a class driver registers.
  */
 
-static void sta206x_hw_takeover(struct sta206x_usbdev_s *priv)
+static void musbdev_hw_takeover(struct musbdev_s *priv)
 {
   irqstate_t flags = up_irq_save();
   uint8_t epinfo;
   uint8_t raminfo;
   int epno;
 
-#ifdef CONFIG_STA206X_USBDEV_ONDEMAND
+#ifdef MUSBDEV_ONDEMAND
   static bool logged;
 
   if (!logged)
     {
-      sta206x_log_init();
+      musbdev_log_init();
       logged = true;
     }
 
@@ -2104,16 +2075,16 @@ static void sta206x_hw_takeover(struct sta206x_usbdev_s *priv)
   g_usbcon_intrtxe  = usb_getreg16(MUSB_INTRTXE);
   g_usbcon_intrrxe  = usb_getreg16(MUSB_INTRRXE);
 #else
-  sta206x_log_init();
+  musbdev_log_init();
 #endif
-  g_sta206x_usbdev_owned = 1;                     /* usbcon: hands off */
+  g_musbdev_owned = 1;                     /* usbcon: hands off */
 
-  up_disable_irq(STA206X_IRQ_USB);
+  up_disable_irq(MUSBDEV_IRQ);
 
   usb_putreg8(usb_getreg8(MUSB_POWER) &
               ~(MUSB_POWER_SOFTCONN | MUSB_POWER_HSENAB), MUSB_POWER);
   priv->softconn = false;
-  priv->disc_t0  = sta206x_now();
+  priv->disc_t0  = musbdev_now();
 
   usb_putreg8(0, MUSB_INTRUSBE);
   usb_putreg16(0, MUSB_INTRTXE);
@@ -2127,23 +2098,23 @@ static void sta206x_hw_takeover(struct sta206x_usbdev_s *priv)
       csr0_put(MUSB_CSR0_FLUSHFIFO);
     }
 
-  for (epno = 1; epno < STA206X_NEPNUM; epno++)
+  for (epno = 1; epno < MUSBDEV_NEPNUM; epno++)
     {
       if (txcsr_get(epno) & MUSB_TXCSR_FIFONOTEMPTY)
         {
-          sta206x_ep_putreg16(epno, MUSB_EP_TXCSR, MUSB_TXCSR_FLUSHFIFO);
+          musbdev_ep_putreg16(epno, MUSB_EP_TXCSR, MUSB_TXCSR_FLUSHFIFO);
         }
 
-      sta206x_ep_putreg16(epno, MUSB_EP_TXCSR, MUSB_TXCSR_CLRDATATOG);
-      sta206x_ep_putreg16(epno, MUSB_EP_TXCSR, 0);
+      musbdev_ep_putreg16(epno, MUSB_EP_TXCSR, MUSB_TXCSR_CLRDATATOG);
+      musbdev_ep_putreg16(epno, MUSB_EP_TXCSR, 0);
 
       if (rxcsr_get(epno) & MUSB_RXCSR_RXPKTRDY)
         {
-          sta206x_ep_putreg16(epno, MUSB_EP_RXCSR, MUSB_RXCSR_FLUSHFIFO);
+          musbdev_ep_putreg16(epno, MUSB_EP_RXCSR, MUSB_RXCSR_FLUSHFIFO);
         }
 
-      sta206x_ep_putreg16(epno, MUSB_EP_RXCSR, MUSB_RXCSR_CLRDATATOG);
-      sta206x_ep_putreg16(epno, MUSB_EP_RXCSR, 0);
+      musbdev_ep_putreg16(epno, MUSB_EP_RXCSR, MUSB_RXCSR_CLRDATATOG);
+      musbdev_ep_putreg16(epno, MUSB_EP_RXCSR, 0);
     }
 
   usb_putreg8(0, MUSB_INDEX);
@@ -2155,7 +2126,7 @@ static void sta206x_hw_takeover(struct sta206x_usbdev_s *priv)
   epinfo  = usb_getreg8(MUSB_EPINFO);
   raminfo = usb_getreg8(MUSB_RAMINFO);
 
-  sta206x_evt(EVT_TAKEOVER, ((uint32_t)epinfo << 8) | raminfo);
+  musbdev_evt(EVT_TAKEOVER, ((uint32_t)epinfo << 8) | raminfo);
   up_irq_restore(flags);
 
   uinfo("MUSB take-over: hwvers=%04x epinfo=%02x raminfo=%02x\n",
@@ -2164,29 +2135,29 @@ static void sta206x_hw_takeover(struct sta206x_usbdev_s *priv)
   UNUSED(raminfo);
 }
 
-static void sta206x_hw_setup(struct sta206x_usbdev_s *priv)
+static void musbdev_hw_setup(struct musbdev_s *priv)
 {
   irqstate_t flags = up_irq_save();
 
-  sta206x_usbreset(priv);
+  musbdev_usbreset(priv);
   priv->devstate = DEVSTATE_POWERED;
 
   (void)usb_getreg8(MUSB_INTRUSB);
   (void)usb_getreg16(MUSB_INTRTX);
   (void)usb_getreg16(MUSB_INTRRX);
 
-  up_enable_irq(STA206X_IRQ_USB);
+  up_enable_irq(MUSBDEV_IRQ);
   up_irq_restore(flags);
 }
 
-static void sta206x_hw_shutdown(struct sta206x_usbdev_s *priv)
+static void musbdev_hw_shutdown(struct musbdev_s *priv)
 {
   irqstate_t flags;
 
-  sta206x_pullup(&priv->usbdev, false);
+  musbdev_pullup(&priv->usbdev, false);
 
   flags = up_irq_save();
-  up_disable_irq(STA206X_IRQ_USB);
+  up_disable_irq(MUSBDEV_IRQ);
   usb_putreg8(0, MUSB_INTRUSBE);
   usb_putreg16(0, MUSB_INTRTXE);
   usb_putreg16(0, MUSB_INTRRXE);
@@ -2202,17 +2173,17 @@ static void sta206x_hw_shutdown(struct sta206x_usbdev_s *priv)
  * not configured the device 20 s after a class driver registered (bad
  * descriptors, endpoint trouble...), restart through the normal reset path
  * so the unit returns to the monitor; the event log at
- * CONFIG_STA206X_USBDEV_LOGADDR survives and tells what happened.
+ * MUSBDEV_LOGADDR survives and tells what happened.
  */
 
-#ifdef CONFIG_STA206X_USBDEV_ENUMWDT
+#ifdef MUSBDEV_ENUMWDT
 static struct work_s g_enum_work;
 
-static void sta206x_enum_check(FAR void *arg)
+static void musbdev_enum_check(FAR void *arg)
 {
   if (g_usbdev.devstate != DEVSTATE_CONFIGURED)
     {
-      sta206x_fbdbg(27, 0xf800);                  /* red: enum watchdog */
+      musbdev_fbdbg(27, 0xf800);                  /* red: enum watchdog */
       syslog(LOG_ERR, "usbdev: not configured by the host after 20 s - "
              "restarting\n");
       up_mdelay(100);
@@ -2223,7 +2194,7 @@ static void sta206x_enum_check(FAR void *arg)
 
 int usbdev_register(struct usbdevclass_driver_s *driver)
 {
-  struct sta206x_usbdev_s *priv = &g_usbdev;
+  struct musbdev_s *priv = &g_usbdev;
   int ret;
 
   usbtrace(TRACE_DEVREGISTER, 0);
@@ -2235,31 +2206,31 @@ int usbdev_register(struct usbdevclass_driver_s *driver)
     }
 
   /* Hook up the driver, then let it bind; the class driver's bind ends
-   * with DEV_CONNECT -> sta206x_pullup(true).  The IRQ must be live by
+   * with DEV_CONNECT -> musbdev_pullup(true).  The IRQ must be live by
    * then.
    */
 
-#ifdef CONFIG_STA206X_USBDEV_ONDEMAND
-  if (!g_sta206x_usbdev_owned)
+#ifdef MUSBDEV_ONDEMAND
+  if (!g_musbdev_owned)
     {
-      sta206x_hw_takeover(priv);                  /* usbcon -> class driver */
+      musbdev_hw_takeover(priv);                  /* usbcon -> class driver */
     }
 #endif
 
   priv->driver = driver;
-  sta206x_fbdbg(21, 0xffe0);                      /* yellow: usbdev_register */
-  sta206x_evt(EVT_REGISTER, 0);
-#ifdef CONFIG_STA206X_USBDEV_ENUMWDT
-  work_queue(HPWORK, &g_enum_work, sta206x_enum_check, NULL, SEC2TICK(20));
+  musbdev_fbdbg(21, 0xffe0);                      /* yellow: usbdev_register */
+  musbdev_evt(EVT_REGISTER, 0);
+#ifdef MUSBDEV_ENUMWDT
+  work_queue(HPWORK, &g_enum_work, musbdev_enum_check, NULL, SEC2TICK(20));
 #endif
-  sta206x_hw_setup(priv);
+  musbdev_hw_setup(priv);
 
   ret = CLASS_BIND(driver, &priv->usbdev);
-  sta206x_fbdbg(22, ret == OK ? 0x07e0 : 0xf800); /* bind ok / failed */
+  musbdev_fbdbg(22, ret == OK ? 0x07e0 : 0xf800); /* bind ok / failed */
   if (ret != OK)
     {
-      usbtrace(TRACE_DEVERROR(STA206X_TRACEERR_BINDFAILED), (uint16_t)-ret);
-      sta206x_hw_shutdown(priv);
+      usbtrace(TRACE_DEVERROR(MUSBDEV_TRACEERR_BINDFAILED), (uint16_t)-ret);
+      musbdev_hw_shutdown(priv);
       priv->driver = NULL;
     }
 
@@ -2268,7 +2239,7 @@ int usbdev_register(struct usbdevclass_driver_s *driver)
 
 int usbdev_unregister(struct usbdevclass_driver_s *driver)
 {
-  struct sta206x_usbdev_s *priv = &g_usbdev;
+  struct musbdev_s *priv = &g_usbdev;
   irqstate_t flags;
   int idx;
 
@@ -2278,12 +2249,12 @@ int usbdev_unregister(struct usbdevclass_driver_s *driver)
       return -EINVAL;
     }
 
-  sta206x_hw_shutdown(priv);
+  musbdev_hw_shutdown(priv);
 
   flags = up_irq_save();
-  for (idx = 0; idx < STA206X_NEPLIST; idx++)
+  for (idx = 0; idx < MUSBDEV_NEPLIST; idx++)
     {
-      sta206x_ep_reset(&priv->eplist[idx]);
+      musbdev_ep_reset(&priv->eplist[idx]);
     }
 
   up_irq_restore(flags);
@@ -2294,26 +2265,26 @@ int usbdev_unregister(struct usbdevclass_driver_s *driver)
   priv->driver = NULL;
   up_irq_restore(flags);
 
-#ifdef CONFIG_STA206X_USBDEV_ONDEMAND
+#ifdef MUSBDEV_ONDEMAND
   /* Give the controller back to usbcon: stay disconnected long enough for
    * the host to notice, then usbcon connects as 1209:0002 again.
    */
 
   if (!up_interrupt_context())
     {
-      sta206x_wait_since(priv->disc_t0,
-                         CONFIG_STA206X_USBDEV_DISCONNECT_MS < 300 ? 300 :
-                         CONFIG_STA206X_USBDEV_DISCONNECT_MS);
+      musbdev_wait_since(priv->disc_t0,
+                         MUSBDEV_DISCONNECT_MS < 300 ? 300 :
+                         MUSBDEV_DISCONNECT_MS);
     }
 
   flags = up_irq_save();
-  up_disable_irq(STA206X_IRQ_USB);
+  up_disable_irq(MUSBDEV_IRQ);
   usb_putreg8(0, MUSB_INTRUSBE);
   usb_putreg16(0, MUSB_INTRTXE);
   usb_putreg16(0, MUSB_INTRRXE);
-  sta206x_evt(EVT_TAKEOVER, 0xffff);              /* hand-back marker */
-  g_sta206x_usbdev_owned = 0;
-  sta206x_usbcon_resume(g_usbcon_intrusbe, g_usbcon_intrtxe,
+  musbdev_evt(EVT_TAKEOVER, 0xffff);              /* hand-back marker */
+  g_musbdev_owned = 0;
+  musbdev_usbcon_resume(g_usbcon_intrusbe, g_usbcon_intrtxe,
                         g_usbcon_intrrxe);
   up_irq_restore(flags);
 #endif
@@ -2323,26 +2294,26 @@ int usbdev_unregister(struct usbdevclass_driver_s *driver)
 
 void arm_usbinitialize(void)
 {
-  struct sta206x_usbdev_s *priv = &g_usbdev;
+  struct musbdev_s *priv = &g_usbdev;
 
   usbtrace(TRACE_DEVINIT, 0);
-  sta206x_fbdbg(16, 0xffff);                      /* white: usb init */
+  musbdev_fbdbg(16, 0xffff);                      /* white: usb init */
 
-  sta206x_sw_setup(priv);
-#ifndef CONFIG_STA206X_USBDEV_ONDEMAND
-  sta206x_hw_takeover(priv);                      /* else: at usbdev_register */
+  musbdev_sw_setup(priv);
+#ifndef MUSBDEV_ONDEMAND
+  musbdev_hw_takeover(priv);                      /* else: at usbdev_register */
 #endif
 
-  if (irq_attach(STA206X_IRQ_USB, sta206x_usb_interrupt, priv) != 0)
+  if (irq_attach(MUSBDEV_IRQ, musbdev_usb_interrupt, priv) != 0)
     {
-      usbtrace(TRACE_DEVERROR(STA206X_TRACEERR_IRQREGISTRATION),
-               STA206X_IRQ_USB);
+      usbtrace(TRACE_DEVERROR(MUSBDEV_TRACEERR_IRQREGISTRATION),
+               MUSBDEV_IRQ);
     }
 }
 
 void arm_usbuninitialize(void)
 {
-  struct sta206x_usbdev_s *priv = &g_usbdev;
+  struct musbdev_s *priv = &g_usbdev;
 
   usbtrace(TRACE_DEVUNINIT, 0);
 
@@ -2351,8 +2322,7 @@ void arm_usbuninitialize(void)
       usbdev_unregister(priv->driver);
     }
 
-  up_disable_irq(STA206X_IRQ_USB);
-  irq_detach(STA206X_IRQ_USB);
+  up_disable_irq(MUSBDEV_IRQ);
+  irq_detach(MUSBDEV_IRQ);
 }
 
-#endif /* CONFIG_STA206X_USBDEV */

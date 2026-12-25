@@ -26,6 +26,16 @@ config MT3351_WDT_KEEPALIVE
 		hang with interrupts off then returns the unit to the usbdebug
 		monitor (and, from flash, to a fresh boot) instead of freezing it.
 
+config MT3351_CRASHLOG
+	bool "Crash log (/dev/crash, /mnt/garmin/crash.txt)"
+	default n
+	depends on MT3351_WDT_KEEPALIVE && MT3351_USBDEV
+	---help---
+		A crash, or a hang that ends in a watchdog reset, leaves a record
+		in RAM; the next boot appends it to /mnt/garmin/crash.txt.  Needs
+		BOARD_CRASHDUMP_CUSTOM and BOARD_RESET_ON_ASSERT=2.  See
+		mt3351_crash.c.
+
 config MT3351_WDT_AUTORESET
 	int "Debug: arm the watchdog at boot, reset after N seconds (0 = off)"
 	default 0
@@ -124,7 +134,7 @@ config MT3351_FWUPDATE
 		(region 0x0e): sector 0 is invalidated first and written last,
 		every sector is read back.  Nothing outside that window and the
 		GARMIN volume can be written.  FWU_TEST writes the same image to
-		an unused part of the region instead (sectors 73824..).
+		an unused part of the region instead (sectors 96000..).
 
 config MT3351_EMMC_WRITE
 	bool "Allow writes to the GARMIN volume (/dev/garmin) only"
@@ -142,7 +152,7 @@ config MT3351_USBDEV
 	default n
 	select USBDEV
 	---help---
-		Mentor MUSB device controller driver (mt3351_usbdev.c, PIO, full
+		Mentor MUSB device controller driver (common/musbdev.c, PIO, full
 		speed).  At boot it soft-disconnects the usbdebug monitor's
 		1209:0001 device and resets the controller; the NuttX class
 		driver (e.g. CDC/ACM) then connects and the host re-enumerates.

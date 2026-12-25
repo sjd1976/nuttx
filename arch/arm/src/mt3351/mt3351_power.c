@@ -57,6 +57,7 @@
 #include <nuttx/arch.h>
 #include <nuttx/irq.h>
 #include <nuttx/kthread.h>
+#include <nuttx/mutex.h>
 #include <nuttx/signal.h>
 #include <nuttx/wdog.h>
 #include <nuttx/fs/fs.h>
@@ -114,6 +115,8 @@ struct pwr_s
 
 static struct pwr_s g_pwr;
 
+extern mutex_t g_mt3351_adclock;         /* mt3351_touch.c */
+
 static uint32_t adc_raw(int ch)
 {
   uint32_t t;
@@ -145,10 +148,9 @@ static int adc_mv(int ch, int mul)
 
   for (int i = 0; i < 4; i++)
     {
-      irqstate_t flags = enter_critical_section();   /* touch uses the ADC */
-
+      nxmutex_lock(&g_mt3351_adclock);               /* touch uses the ADC */
       sum += adc_raw(ch);
-      leave_critical_section(flags);
+      nxmutex_unlock(&g_mt3351_adclock);
     }
 
   return (int)((2800u * (sum / 4) + 512) / 1023) * mul;

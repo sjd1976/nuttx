@@ -93,13 +93,25 @@ up_get_icache_linesize:
 	.globl	up_coherent_dcache
 	.type	up_coherent_dcache, function
 
+/* Ensure coherency between the Icache and the Dcache in the region described
+ * by r0=start and r1=len.  Cleans the corresponding Dcache lines and
+ * invalidates the corresponding ICache lines.
+ */
+
+	.globl	up_coherent_dcache
+	.type	up_coherent_dcache, function
+
 up_coherent_dcache:
+	cmp		r1, #0
+	moveq		pc, lr
+	add		r1, r0, r1
 	bic		r0, r0, #CACHE_DLINESIZE - 1
 1:	mcr		p15, 0, r0, c7, c10, 1		/* Clean D entry */
 	mcr		p15, 0, r0, c7, c5, 1		/* Invalidate I entry */
 	add		r0, r0, #CACHE_DLINESIZE
 	cmp		r0, r1
 	blo		1b
+	mov		r0, #0
 	mcr		p15, 0, r0, c7, c10, 4		/* Drain WB */
 	mov		pc, lr
 	.size	up_coherent_dcache, .-up_coherent_dcache

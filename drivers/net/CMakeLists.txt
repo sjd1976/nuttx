@@ -64,6 +64,10 @@ if(CONFIG_NET)
     list(APPEND SRCS slip.c)
   endif()
 
+  if(CONFIG_NET_USBSLIP)
+    list(APPEND SRCS usbslip.c)
+  endif()
+
   if(CONFIG_NET_TUN)
     list(APPEND SRCS tun.c)
   endif()

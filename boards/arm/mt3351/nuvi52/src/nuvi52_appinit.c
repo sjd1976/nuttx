@@ -30,7 +30,19 @@
 #  include <nuttx/video/fb.h>
 #endif
 
+#ifdef CONFIG_NUVI52_USBNET
+#  include <nuttx/net/slip.h>
+#  include <nuttx/net/usbslip.h>
+#endif
+
 #include "chip.h"
+
+#ifdef CONFIG_NET
+void arm_netinitialize(void)
+{
+  /* sl0 is registered in board_late_initialize() after /dev/usbnet. */
+}
+#endif
 
 #ifdef CONFIG_BOARD_LATE_INITIALIZE
 void board_late_initialize(void)
@@ -131,12 +143,33 @@ void board_late_initialize(void)
 #  endif
 #endif
 
+#ifdef CONFIG_NUVI52_USBNET
+  ret = usbslip_initialize();
+  if (ret == OK)
+    {
+      ret = slip_initialize(0, "/dev/usbnet");
+    }
+
+  if (ret < 0)
+    {
+      syslog(LOG_ERR, "usbnet failed: %d\n", ret);
+    }
+#endif
+
 #if defined(CONFIG_USBDEV_COMPOSITE) && defined(CONFIG_USBMSC_COMPOSITE)
   {
     int nuvi52_usbdrive_initialize(void);
 
     nuvi52_usbdrive_initialize();
   }
+#endif
+
+#ifdef CONFIG_MT3351_CRASHLOG
+  ret = mt3351_crash_initialize();
+  if (ret < 0)
+    {
+      syslog(LOG_ERR, "crash log init failed: %d\n", ret);
+    }
 #endif
 
   mt3351_fbdbg(29, 0xffff);                      /* white: late init done */

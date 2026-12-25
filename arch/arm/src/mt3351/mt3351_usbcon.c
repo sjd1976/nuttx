@@ -334,14 +334,14 @@ static void usbcon_ep0_service(void)
 }
 
 #ifdef CONFIG_MT3351_USBDEV
-/* CONFIG_MT3351_USBDEV: mt3351_usbdev.c owns the MUSB once
- * g_mt3351_usbdev_owned is set (arm_usbinitialize).  From then on this
+/* CONFIG_MT3351_USBDEV: musbdev.c owns the MUSB once
+ * g_musbdev_owned is set (arm_usbinitialize).  From then on this
  * file never touches the controller: console output (up_putc, syslog)
- * goes to the driver's RAM log instead (mt3351_usbdev_log()).
+ * goes to the driver's RAM log instead (musbdev_log()).
  */
 
-extern volatile int g_mt3351_usbdev_owned;
-void mt3351_usbdev_log(const char *buf, size_t len);
+extern volatile int g_musbdev_owned;
+void musbdev_log(const char *buf, size_t len);
 #endif
 
 /* Console output ring (2026-11-22): every byte NuttX prints goes into a
@@ -441,7 +441,7 @@ static void log_pump(void)
 void mt3351_usbcon_poll(void)
 {
 #ifdef CONFIG_MT3351_USBDEV
-  if (g_mt3351_usbdev_owned)
+  if (g_musbdev_owned)
     {
       return;                                    /* INTR* are read-to-clear */
     }
@@ -515,9 +515,9 @@ static void usbcon_write(const char *buf, size_t len)
   const struct mon_api *m = mon_api();
 
 #ifdef CONFIG_MT3351_USBDEV
-  if (g_mt3351_usbdev_owned)
+  if (g_musbdev_owned)
     {
-      mt3351_usbdev_log(buf, len);
+      musbdev_log(buf, len);
       return;
     }
 
@@ -671,6 +671,10 @@ void arm_earlyserialinit(void)
 
 void mt3351_earlyinit(void)
 {
+#ifdef CONFIG_MT3351_CRASHLOG
+  mt3351_crash_early();                          /* reads the old logs */
+#endif
+
   log_init();                                    /* before any output */
 
 #ifdef CONFIG_MT3351_FBDBG

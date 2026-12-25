@@ -1,5 +1,5 @@
 /****************************************************************************
- * arch/arm/src/sta206x/hardware/sta206x_usb.h
+ * arch/arm/src/common/musbdev_regs.h
  *
  * SPDX-License-Identifier: Apache-2.0
  *
@@ -20,13 +20,13 @@
  *
  ****************************************************************************/
 
-#ifndef __ARCH_ARM_SRC_STA206X_HARDWARE_STA206X_USB_H
-#define __ARCH_ARM_SRC_STA206X_HARDWARE_STA206X_USB_H
+#ifndef __ARCH_ARM_SRC_COMMON_MUSBDEV_REGS_H
+#define __ARCH_ARM_SRC_COMMON_MUSBDEV_REGS_H
 
-/* Mentor Graphics MUSBHDRC device controller at 0x10200000 (STA_USB_BASE).
- * The common register block 0x00-0x7f has the standard MUSB layout
- * (identical to arch/risc-v/src/mpfs/hardware/mpfs_usb.h).  Vendor extras
- * beyond the standard block (if any) are NOT used.
+/* Mentor Graphics MUSBHDRC device controller, registers as offsets from
+ * USB_BASE.  0x00-0x7f has the standard MUSB layout (identical to
+ * arch/risc-v/src/mpfs/hardware/mpfs_usb.h); vendor extras beyond it are not
+ * used.
  */
 
 #include "chip.h"
@@ -47,7 +47,7 @@
 
 /* Indexed endpoint CSR window (selected by MUSB_INDEX), +0x10..+0x1f.  The
  * same layout is repeated per endpoint in the optional "flat" window at
- * +0x100 + 0x10 * ep (not known to exist on the STA206X).
+ * +0x100 + 0x10 * ep (not known to exist on the MT3351).
  */
 
 #define MUSB_INDEXED_BASE   0x10
@@ -156,4 +156,4 @@
 #define MUSB_FIFOSZ_DPB        0x10   /* double packet buffering (unused) */
 #define MUSB_FIFOSZ_SZ(n)      ((n) & 0x0f)  /* size = 8 << n */
 
-#endif /* __ARCH_ARM_SRC_STA206X_HARDWARE_STA206X_USB_H */
+#endif /* __ARCH_ARM_SRC_COMMON_MUSBDEV_REGS_H */

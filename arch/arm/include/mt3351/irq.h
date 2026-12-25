@@ -25,6 +25,7 @@
 /* MediaTek MT3351 CIRQ interrupt numbers (as used by the Garmin loader). */
 
 #define MT3351_IRQ_LCDCLK     1   /* near LCD/clock code in the loader (unconfirmed) */
+#define MT3351_IRQ_UART1      3   /* GPS UART (bring-up notes) */
 #define MT3351_IRQ_USB        8   /* Mentor MUSB @0x80100000 */
 #define MT3351_IRQ_RTC       10   /* probably RTC */
 #define MT3351_IRQ_GPT       39   /* GPT timer (ch1 = system tick) */

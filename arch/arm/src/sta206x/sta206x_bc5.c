@@ -38,7 +38,13 @@
 #include <nuttx/semaphore.h>
 #include <nuttx/irq.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <termios.h>
 #include <nuttx/fs/fs.h>
+#include <nuttx/poll.h>
+#ifdef CONFIG_CRYPTO_RANDOM_POOL
+#  include <nuttx/random.h>
+#endif
 
 #include "arm_internal.h"
 #include "chip.h"
@@ -52,8 +58,11 @@
 #define U_FBRD     (U + 0x28)
 #define U_LCRH     (U + 0x2c)
 #define U_CR       (U + 0x30)
+#define U_IFLS     (U + 0x34)
 #define U_IMSC     (U + 0x38)
 #define U_ICR      (U + 0x44)
+#define DR_OE      (1u << 11)                    /* a byte before this one was lost */
+#define INT_RX     0x50u                         /* RX level, RX timeout */
 #define FR_RXFE    (1u << 4)
 #define FR_TXFF    (1u << 5)
 
@@ -72,6 +81,21 @@ static uint8_t  g_vmq_len[VMQ_N];
 static uint32_t g_vmq_w;
 static uint32_t g_vmq_r;
 static uint32_t g_vmq_drop;
+
+/* Received SPP (channel 13 sub-type 0x02) raw byte stream for /dev/btspp. */
+
+#define SPP_RX_SZ   4096
+#define SPP_TX_MAX  96
+#define SPP_POLL_N  2
+
+static uint8_t  g_spp_rx[SPP_RX_SZ];
+static uint32_t g_spp_w;
+static uint32_t g_spp_r;
+static uint32_t g_spp_drop;
+static uint32_t g_spp_rx_bytes;
+static uint32_t g_spp_tx_bytes;
+static sem_t    g_spp_sem = SEM_INITIALIZER(0);
+static FAR struct pollfd_s *g_spp_fds[SPP_POLL_N];
 
 /* Diagnostics: packets per BCSP channel, and the last few packets on
  * channels this driver does not consume (anything but 0/1/2/13), e.g.
@@ -113,6 +137,14 @@ static struct
   /* last VM (ch13) message */
 
   volatile uint32_t vm_n;
+
+  /* reply that sta206x_bc5_vm() waits for: caught in handle(), because an
+   * event right behind it would overwrite vm_msg before the waiter looks
+   */
+
+  volatile uint16_t vm_want;                     /* 0 = none */
+  volatile bool vm_got;
+  uint16_t vm_status;
   uint8_t  vm_msg[VMQ_SZ];
   volatile int vm_len;
 
@@ -134,6 +166,23 @@ static uint8_t g_rb[300];
 static int g_rn;
 static bool g_esc;
 
+/* UART bytes, moved out of the 16-byte FIFO by the interrupt (and by the RX
+ * thread, which also takes over if the interrupt turns out not to work).
+ */
+
+#define RING_SZ        1024                    /* power of 2, ~90 ms */
+#define IRQ_EMPTY_MAX  64
+
+static uint8_t g_ring[RING_SZ];
+static volatile uint32_t g_ring_w;
+static volatile uint32_t g_ring_r;
+static volatile uint32_t g_ring_drop;
+static volatile uint32_t g_overrun;            /* UART FIFO overruns */
+static volatile uint32_t g_irqs;
+static volatile bool g_irq_off;
+static volatile bool g_rx_wait;
+static sem_t g_rx_sem = SEM_INITIALIZER(0);
+
 static uint32_t elapsed(uint32_t t0)
 {
   return t0 - getreg32(STA_FREERUN);
@@ -141,6 +190,7 @@ static uint32_t elapsed(uint32_t t0)
 
 static void link_reset(void);
 static void vmq_put(const uint8_t *p, int k);
+static void spp_put(const uint8_t *p, int n);
 
 static void tx(uint8_t c)
 {
@@ -205,14 +255,16 @@ static void send_unrel(int chan, const uint8_t *p, int len)
 static int send_rel(int chan, const uint8_t *p, int len)
 {
   uint8_t seq;
-  uint32_t links = g_bc5.links;
+  uint32_t links;
 
+  nxmutex_lock(&g_bc5.txlock);
+  links = g_bc5.links;
   if (g_bc5.state != 2)
     {
+      nxmutex_unlock(&g_bc5.txlock);
       return -ENOTCONN;
     }
 
-  nxmutex_lock(&g_bc5.txlock);
   seq = g_bc5.txseq++;
   send_raw(chan, true, seq, p, len);
   nxmutex_unlock(&g_bc5.txlock);
@@ -221,7 +273,11 @@ static int send_rel(int chan, const uint8_t *p, int len)
     {
       for (int i = 0; i < 25; i++)
         {
-          if (g_bc5.links != links)
+          /* state: the chip restarted and the link is not up again yet;
+           * our packet belongs to the old link, so stop sending it.
+           */
+
+          if (g_bc5.links != links || g_bc5.state != 2)
             {
               return -ECONNRESET;
             }
@@ -268,6 +324,14 @@ static void handle(int n)
     }
 
   g_bc5.rx_frames++;
+#ifdef CONFIG_CRYPTO_RANDOM_POOL
+  /* Radio-side packet arrival jitter, timed by the fast free-running
+   * counter (the pool's own timestamps only have tick resolution).
+   */
+
+  up_rngaddint(RND_SRC_TIME, (int)(getreg32(STA_FREERUN) ^
+                                   ((uint32_t)h[3] << 24) ^ (uint32_t)n));
+#endif
   if (g_bc5.state == 2)
     {
       g_bc5.peer_ack = (h[0] >> 3) & 7;
@@ -334,12 +398,59 @@ static void handle(int n)
     }
   else if (chan == 13)
     {
-      int k = len < (int)sizeof(g_bc5.vm_msg) ? len : (int)sizeof(g_bc5.vm_msg);
-      memcpy(g_bc5.vm_msg, p, k);
-      g_bc5.vm_len = k;
-      g_bc5.vm_n++;
-      vmq_put(p, k);
+      if (len >= 4 && p[2] == 0x02)
+        {
+          uint16_t w0 = p[0] | (p[1] << 8);
+          int nbytes = w0 > 2 ? (int)(w0 - 2) * 2 - (p[3] == 1 ? 1 : 0) : 0;
+
+          if (nbytes > len - 4)
+            {
+              nbytes = len - 4;
+            }
+
+          if (nbytes > 0)
+            {
+              spp_put(p + 4, nbytes);
+            }
+        }
+      else
+        {
+          int k = len < (int)sizeof(g_bc5.vm_msg) ? len : (int)sizeof(g_bc5.vm_msg);
+          memcpy(g_bc5.vm_msg, p, k);
+          g_bc5.vm_len = k;
+          g_bc5.vm_n++;
+          if (k >= 10 && g_bc5.vm_want != 0 && !g_bc5.vm_got &&
+              (p[4] | p[5] << 8) == g_bc5.vm_want)
+            {
+              g_bc5.vm_status = p[8] | p[9] << 8;
+              g_bc5.vm_got = true;
+            }
+
+          vmq_put(p, k);
+        }
     }
+}
+
+static void spp_put(const uint8_t *p, int n)
+{
+  irqstate_t flags = enter_critical_section();
+
+  for (int i = 0; i < n; i++)
+    {
+      if (g_spp_w - g_spp_r >= SPP_RX_SZ)
+        {
+          g_spp_r++;
+          g_spp_drop++;
+        }
+
+      g_spp_rx[g_spp_w % SPP_RX_SZ] = p[i];
+      g_spp_w++;
+    }
+
+  g_spp_rx_bytes += (uint32_t)n;
+  leave_critical_section(flags);
+  nxsem_post(&g_spp_sem);
+  poll_notify(g_spp_fds, SPP_POLL_N, POLLIN);
 }
 
 static void vmq_put(const uint8_t *p, int k)
@@ -360,12 +471,105 @@ static void vmq_put(const uint8_t *p, int k)
   nxsem_post(&g_vmq_sem);
 }
 
-static void rx_poll(void)
+/* Move what the UART holds into the ring.  From the interrupt, or with
+ * interrupts disabled.  Returns false if there was nothing.
+ */
+
+static bool uart_drain(void)
 {
+  bool any = false;
+
   while (!(getreg32(U_FR) & FR_RXFE))
     {
-      uint8_t c = getreg32(U_DR) & 0xff;
+      uint32_t d = getreg32(U_DR);
 
+      any = true;
+      if (d & DR_OE)
+        {
+          g_overrun++;
+        }
+
+      if (g_ring_w - g_ring_r < RING_SZ)
+        {
+          g_ring[g_ring_w % RING_SZ] = d & 0xff;
+          g_ring_w++;
+        }
+      else
+        {
+          g_ring_drop++;
+        }
+    }
+
+  return any;
+}
+
+static int uart_interrupt(int irq, FAR void *context, FAR void *arg)
+{
+  static int empty;
+
+  g_irqs++;
+  if (uart_drain())
+    {
+      empty = 0;
+    }
+  else if (++empty >= IRQ_EMPTY_MAX)
+    {
+      /* A line that stays active for nothing would stop the system: give
+       * up on it, the RX thread goes back to polling every ms.
+       */
+
+      putreg32(0, U_IMSC);
+      up_disable_irq(STA206X_IRQ_UART3);
+      g_irq_off = true;
+    }
+
+  putreg32(INT_RX, U_ICR);
+  if (g_rx_wait)
+    {
+      g_rx_wait = false;
+      nxsem_post(&g_rx_sem);
+    }
+
+  return OK;
+}
+
+/* Sleep until the interrupt brings bytes; at most 1 ms while it has not
+ * proved to work, else 10 ms.
+ */
+
+static void rx_wait(void)
+{
+  irqstate_t flags;
+
+  if (g_irqs == 0 || g_irq_off)
+    {
+      nxsig_usleep(1000);
+      return;
+    }
+
+  flags = enter_critical_section();
+  if (g_ring_r == g_ring_w)
+    {
+      g_rx_wait = true;
+      nxsem_tickwait(&g_rx_sem, MSEC2TICK(10));
+      g_rx_wait = false;
+    }
+
+  leave_critical_section(flags);
+}
+
+static void rx_poll(void)
+{
+  irqstate_t flags = enter_critical_section();
+
+  uart_drain();
+  leave_critical_section(flags);
+
+  while (g_ring_r != g_ring_w)
+    {
+      uint8_t c = g_ring[g_ring_r % RING_SZ];
+
+      g_ring_r++;
       if (c == 0xc0)
         {
           int n = g_rn;
@@ -611,12 +815,14 @@ static bool pair_key(uint16_t key)
   return key >= PAIR_FIRST && key <= PAIR_LAST && key != PAIR_SKIP;
 }
 
+/* Words in a key; 0 = the chip says it has none; < 0 = no usable answer. */
+
 static int ps_size(uint16_t key, uint16_t stores)
 {
   uint16_t w[4] = { key, 0, stores, 0 };       /* PSSIZE {key, size, stores} */
   int r = sta206x_bc5_bccmd(0, 0x3006, w, 4);
 
-  return r == 0 ? (int)w[1] : -1;
+  return r == 0 ? (int)w[1] : r < 0 ? r : 0;
 }
 
 static void pair_load(void)
@@ -698,8 +904,19 @@ static int pair_save(void)
       int sz;
       bool same;
 
-      if (!pair_key(key) || (sz = ps_size(key, 0x0008)) <= 0 || sz > 72 ||
-          o + 4 + 2 * sz + 4 > PAIR_MAX)
+      if (!pair_key(key))
+        {
+          continue;
+        }
+
+      sz = ps_size(key, 0x0008);
+      if (sz < 0)
+        {
+          ret = sz;
+          goto abort;
+        }
+
+      if (sz == 0 || sz > 72 || o + 4 + 2 * sz + 4 > PAIR_MAX)
         {
           continue;
         }
@@ -708,9 +925,11 @@ static int pair_save(void)
       w[0] = key;
       w[1] = sz;
       w[2] = 0x0008;
-      if (sta206x_bc5_bccmd(0, 0x7003, w, 3 + sz) != 0)
+      ret = sta206x_bc5_bccmd(0, 0x7003, w, 3 + sz);
+      if (ret != 0)
         {
-          continue;
+          ret = ret < 0 ? ret : -EIO;
+          goto abort;
         }
 
       t = tmpl_find(key, &tn);
@@ -778,6 +997,18 @@ static int pair_save(void)
     }
 
   return ret < 0 ? ret : 0;
+
+  /* One key could not be read: a file without it would lose the phone, so
+   * the old file stays.
+   */
+
+abort:
+  memset(w, 0, sizeof(w));
+  memset(g_pairbuf, 0, sizeof(g_pairbuf));
+  g_pair_save_ret = ret;
+  nxmutex_unlock(&g_pairlock);
+  syslog(LOG_WARNING, "bc5: pairing not saved: %d\n", ret);
+  return ret;
 }
 
 /* VM message on channel 13: m = {len_words, 0x0201, id, ...} as bytes.
@@ -787,34 +1018,29 @@ static int pair_save(void)
 
 int sta206x_bc5_vm(const uint8_t *m, int len, uint16_t want)
 {
-  uint32_t n0;
   int ret;
 
   nxmutex_lock(&g_bc5.reqlock);
-  n0 = g_bc5.vm_n;
+  g_bc5.vm_want = 0;
+  g_bc5.vm_got = false;
+  g_bc5.vm_want = want;                          /* the reply may beat the ack */
   ret = send_rel(13, m, len);
   if (ret == OK)
     {
       ret = -ETIMEDOUT;
       for (int i = 0; i < 150; i++)              /* 1.5 s */
         {
-          if (g_bc5.vm_n != n0)
+          if (g_bc5.vm_got)
             {
-              uint8_t *r = g_bc5.vm_msg;
-              uint16_t id = r[4] | r[5] << 8;
-
-              n0 = g_bc5.vm_n;
-              if (id == want && g_bc5.vm_len >= 10)
-                {
-                  ret = r[8] | r[9] << 8;
-                  break;
-                }
+              ret = g_bc5.vm_status;
+              break;
             }
 
           nxsig_usleep(10000);
         }
     }
 
+  g_bc5.vm_want = 0;
   nxmutex_unlock(&g_bc5.reqlock);
   return ret;
 }
@@ -959,7 +1185,7 @@ static int bc5_thread(int argc, FAR char *argv[])
           send_unrel(1, g_bc5.state == 0 ? SYNC : CONF, 4);
         }
 
-      nxsig_usleep(1000);
+      rx_wait();
     }
 
   return 0;
@@ -967,7 +1193,7 @@ static int bc5_thread(int argc, FAR char *argv[])
 
 static ssize_t bc5_read(FAR struct file *filep, FAR char *buf, size_t len)
 {
-  static char tmp[640];                           /* not on the caller stack */
+  static char tmp[704];                           /* not on the caller stack */
   int k = snprintf(tmp, sizeof(tmp),
                    "phase=%d err=%d link=%d links=%lu rx=%lu bad=%lu "
                    "retx=%lu vm_n=%lu vmq_drop=%lu\n", g_bc5.phase, g_bc5.err,
@@ -979,12 +1205,21 @@ static ssize_t bc5_read(FAR struct file *filep, FAR char *buf, size_t len)
                    (unsigned long)g_vmq_drop);
 
   k += snprintf(tmp + k, sizeof(tmp) - k,
+                "uart: irqs=%lu%s overruns=%lu ring_drop=%lu\n",
+                (unsigned long)g_irqs, g_irq_off ? " (off)" : "",
+                (unsigned long)g_overrun, (unsigned long)g_ring_drop);
+  k += snprintf(tmp + k, sizeof(tmp) - k,
                 "app ps: %u/%u in RAM store, active op02 %d op04 %d\n",
                 g_ps_ok, g_ps_n, g_act02, g_act04);
   k += snprintf(tmp + k, sizeof(tmp) - k,
                 "pairing: boot load %d (%u keys), last save %d (%u keys)\n",
                 g_pair_load_ret, g_pair_loaded, g_pair_save_ret,
                 g_pair_saved);
+  k += snprintf(tmp + k, sizeof(tmp) - k,
+                "spp: rx=%lu tx=%lu drop=%lu\n",
+                (unsigned long)g_spp_rx_bytes,
+                (unsigned long)g_spp_tx_bytes,
+                (unsigned long)g_spp_drop);
   if (g_psline[0] != 0)
     {
       k += snprintf(tmp + k, sizeof(tmp) - k, "%s\n", g_psline);
@@ -1171,6 +1406,11 @@ static ssize_t btvm_write(FAR struct file *filep, FAR const char *buf,
       return -EINVAL;
     }
 
+  if ((m[4] | m[5] << 8) == 0x26 && len == 8)
+    {
+      return -EPERM;                             /* without payload it kills the VM app */
+    }
+
   if (!sta206x_bc5_ready())
     {
       return -ENOTCONN;
@@ -1186,6 +1426,177 @@ static const struct file_operations g_btvm_fops =
 {
   .read  = btvm_read,
   .write = btvm_write,
+};
+
+/* /dev/btspp: raw Bluetooth Classic SPP byte stream over RoadTunes
+ * (BCSP channel 13 sub-type 0x02).  read() blocks up to 1 s then -EAGAIN
+ * (immediately with O_NONBLOCK).  write() chunks into <= 96-byte frames.
+ */
+
+static ssize_t btspp_read(FAR struct file *filep, FAR char *buf, size_t len)
+{
+  irqstate_t flags;
+  uint32_t avail;
+  size_t n;
+  int ret;
+
+  for (; ; )
+    {
+      flags = enter_critical_section();
+      avail = g_spp_w - g_spp_r;
+      if (avail > 0)
+        {
+          n = avail < len ? (size_t)avail : len;
+          for (size_t i = 0; i < n; i++)
+            {
+              buf[i] = (char)g_spp_rx[(g_spp_r + i) % SPP_RX_SZ];
+            }
+
+          g_spp_r += (uint32_t)n;
+          leave_critical_section(flags);
+          return (ssize_t)n;
+        }
+
+      leave_critical_section(flags);
+      if (filep->f_oflags & O_NONBLOCK)
+        {
+          return -EAGAIN;
+        }
+
+      ret = nxsem_tickwait(&g_spp_sem, MSEC2TICK(1000));
+      if (ret == -ETIMEDOUT)
+        {
+          return -EAGAIN;
+        }
+      else if (ret < 0)
+        {
+          return ret;
+        }
+    }
+}
+
+static ssize_t btspp_write(FAR struct file *filep, FAR const char *buf,
+                           size_t len)
+{
+  size_t off = 0;
+  int ret;
+
+  if (!sta206x_bc5_ready())
+    {
+      return -ENOTCONN;
+    }
+
+  while (off < len)
+    {
+      size_t n = len - off > SPP_TX_MAX ? SPP_TX_MAX : len - off;
+      uint16_t nw = (uint16_t)((n + 1) / 2 + 2);
+      uint8_t frame[4 + SPP_TX_MAX];
+
+      frame[0] = nw & 0xff;
+      frame[1] = nw >> 8;
+      frame[2] = 0x02;
+      frame[3] = (n & 1) ? 0x01 : 0x02;
+      memcpy(frame + 4, (FAR const uint8_t *)buf + off, n);
+      if (n & 1)
+        {
+          frame[4 + n] = 0;
+        }
+
+      nxmutex_lock(&g_bc5.reqlock);
+      ret = send_rel(13, frame, nw * 2);
+      nxmutex_unlock(&g_bc5.reqlock);
+      if (ret < 0)
+        {
+          return off > 0 ? (ssize_t)off : ret;
+        }
+
+      off += n;
+      g_spp_tx_bytes += (uint32_t)n;
+    }
+
+  return (ssize_t)off;
+}
+
+static int btspp_poll(FAR struct file *filep, FAR struct pollfd_s *fds,
+                      bool setup)
+{
+  irqstate_t flags;
+  int ret = OK;
+
+  (void)filep;
+  flags = enter_critical_section();
+  if (setup)
+    {
+      int i;
+
+      for (i = 0; i < SPP_POLL_N; i++)
+        {
+          if (g_spp_fds[i] == NULL)
+            {
+              g_spp_fds[i] = fds;
+              fds->priv = &g_spp_fds[i];
+              break;
+            }
+        }
+
+      if (i >= SPP_POLL_N)
+        {
+          ret = -EBUSY;
+        }
+      else
+        {
+          pollevent_t ev = POLLOUT;
+
+          if (g_spp_w != g_spp_r)
+            {
+              ev |= POLLIN;
+            }
+
+          leave_critical_section(flags);
+          poll_notify(&fds, 1, ev);
+          return OK;
+        }
+    }
+  else if (fds->priv != NULL)
+    {
+      *(FAR struct pollfd_s **)fds->priv = NULL;
+      fds->priv = NULL;
+    }
+
+  leave_critical_section(flags);
+  return ret;
+}
+
+static int btspp_ioctl(FAR struct file *filep, int cmd, unsigned long arg)
+{
+  (void)filep;
+  switch (cmd)
+    {
+      case TCGETS:
+        if (arg != 0)
+          {
+            memset((FAR void *)(uintptr_t)arg, 0, sizeof(struct termios));
+          }
+
+        return OK;
+
+      case TCSETS:
+      case TCSETSW:
+      case TCSETSF:
+      case TCFLSH:
+        return OK;
+
+      default:
+        return -ENOTTY;
+    }
+}
+
+static const struct file_operations g_btspp_fops =
+{
+  .read  = btspp_read,
+  .write = btspp_write,
+  .poll  = btspp_poll,
+  .ioctl = btspp_ioctl,
 };
 
 int sta206x_bc5_initialize(void)
@@ -1209,10 +1620,16 @@ int sta206x_bc5_initialize(void)
 
   putreg32(0, U_RSR);
   link_reset();
+  irq_attach(STA206X_IRQ_UART3, uart_interrupt, NULL);
+  modifyreg32(U_IFLS, 7u << 3, 1u << 3);         /* RX interrupt at 4 bytes */
+  putreg32(INT_RX, U_ICR);
+  putreg32(INT_RX, U_IMSC);
+  up_enable_irq(STA206X_IRQ_UART3);
   putreg32(RST, GPIO1 + 0x08);
 
   kthread_create("bc5", 120, 2048, bc5_thread, NULL);
   kthread_create("bc5setup", 100, 2048, bc5_setup, NULL);
   register_driver("/dev/btvm", &g_btvm_fops, 0666, NULL);
+  register_driver("/dev/btspp", &g_btspp_fops, 0666, NULL);
   return register_driver("/dev/bc5", &g_bc5_fops, 0666, NULL);
 }

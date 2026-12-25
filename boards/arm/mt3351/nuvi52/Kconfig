@@ -5,4 +5,15 @@
 
 if ARCH_BOARD_NUVI52
 comment "Garmin nuvi 52 board options"
+
+config NUVI52_USBNET
+	bool "Network link to an ESP32 on the USB port"
+	default n
+	depends on USBDEV_COMPOSITE && USBMSC_COMPOSITE && NET_SLIP
+	select NET_USBSLIP
+	---help---
+		Third USB interface (EP1 IN, EP2 OUT) that carries /dev/usbnet to
+		an ESP32-S3 USB host sharing its Wi-Fi (tools/esp32/nuvi-bridge).
+		Registered as sl0.
+
 endif

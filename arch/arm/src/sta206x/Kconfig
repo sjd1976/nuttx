@@ -73,12 +73,22 @@ config STA206X_GPS
 		missing) and exposes the
 		polled RCIF mailbox as GPSIOC_RPC.  Used by apps/examples/nuvigps.
 
+config STA206X_USBNET
+	bool "Network link beside the USB console (/dev/usbnet)"
+	default n
+	depends on NET_SLIP
+	select NET_USBSLIP
+	---help---
+		SLIP byte stream on the console's own USB endpoints, for an
+		ESP32-S3 USB host that shares its Wi-Fi (tools/esp32/nuvi-bridge).
+		The board registers it as sl1, so NET_SLIP_NINTERFACES must be 2.
+
 config STA206X_USBDEV
 	bool "NuttX USB device driver (takes the MUSB over from the monitor)"
 	default n
 	select USBDEV
 	---help---
-		Mentor MUSB device controller driver (sta206x_usbdev.c, ported
+		Mentor MUSB device controller driver (common/musbdev.c, ported
 		from the nuvi52's, PIO, full speed, fixed FIFOs).  At boot it
 		soft-disconnects the m5 monitor's 1209:0002 device; the class
 		driver connects and the host re-enumerates.  usbcon stays

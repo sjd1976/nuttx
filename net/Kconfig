@@ -290,6 +290,13 @@ config NET_SLIP_NINTERFACES
 		interfaces to support.
 		Default: 1
 
+config NET_USBSLIP
+	bool
+	default n
+	---help---
+		/dev/usbnet, a SLIP byte stream in small USB packets.  Selected by
+		the USB side that carries it.
+
 endif # NET_SLIP
 
 menuconfig NET_TUN
