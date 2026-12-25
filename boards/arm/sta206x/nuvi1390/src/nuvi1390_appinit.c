@@ -17,6 +17,21 @@
 #ifdef CONFIG_VIDEO_FB
 #  include <nuttx/video/fb.h>
 #endif
+#ifdef CONFIG_NET_SLIP
+#  include <nuttx/net/slip.h>
+#endif
+#ifdef CONFIG_CRYPTO_RANDOM_POOL
+#  include <nuttx/random.h>
+#  include "arm_internal.h"
+#  include "chip.h"
+#endif
+
+#ifdef CONFIG_NET
+void arm_netinitialize(void)
+{
+  /* sl0 is registered in board_late_initialize() after /dev/btspp. */
+}
+#endif
 
 #ifdef CONFIG_BOARD_LATE_INITIALIZE
 void board_late_initialize(void)
@@ -49,6 +64,35 @@ void board_late_initialize(void)
     sta206x_bc5_initialize();
     sta206x_pcm_initialize();
   }
+#endif
+
+#ifdef CONFIG_NET_SLIP
+  ret = slip_initialize(0, "/dev/btspp");
+  if (ret < 0)
+    {
+      syslog(LOG_ERR, "slip_initialize failed: %d\n", ret);
+    }
+
+#ifdef CONFIG_STA206X_USBNET
+  {
+    int usbslip_initialize(void);
+
+    ret = usbslip_initialize();
+    if (ret == OK)
+      {
+        ret = slip_initialize(1, "/dev/usbnet");
+      }
+
+    if (ret < 0)
+      {
+        syslog(LOG_ERR, "usbnet failed: %d\n", ret);
+      }
+  }
+#endif
+#endif
+
+#ifdef CONFIG_CRYPTO_RANDOM_POOL
+  up_rngaddint(RND_SRC_TIME, getreg32(STA_FREERUN));
 #endif
 
 #ifdef CONFIG_STA206X_GPS
@@ -113,6 +157,13 @@ void board_late_initialize(void)
     {
       syslog(LOG_ERR, "mount /proc failed: %d\n", ret);
     }
+#endif
+
+#ifdef CONFIG_NUVI1390_SYMTAB
+  {
+    void nuvi1390_keep_exports(void);
+    nuvi1390_keep_exports();
+  }
 #endif
 
   UNUSED(ret);

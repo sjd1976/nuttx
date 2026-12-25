@@ -357,7 +357,7 @@ static void slip_transmit(FAR struct slip_driver_s *self)
 
   for (p = memchr(&self->txbuf[1], SLIP_ESC, self->txlen - 1);
        p != NULL;
-       p = memchr(p, SLIP_ESC, self->txlen - 1))
+       p = memchr(p, SLIP_ESC, self->txlen - (p - self->txbuf)))
     {
       ssize_t postfix_len = self->txlen - (p - self->txbuf) - 1;
 
@@ -380,7 +380,7 @@ static void slip_transmit(FAR struct slip_driver_s *self)
 
   for (p = memchr(&self->txbuf[1], SLIP_END, self->txlen - 1);
        p != NULL;
-       p = memchr(p, SLIP_END, self->txlen - 1))
+       p = memchr(p, SLIP_END, self->txlen - (p - self->txbuf)))
     {
       ssize_t postfix_len = self->txlen - (p - self->txbuf) - 1;
 
@@ -784,8 +784,9 @@ static void slip_interrupt_work(FAR void *arg)
 
   /* Check if we received an incoming packet, if so, call slip_receive() */
 
-  if (self->rxlen == sizeof(self->rxbuf) ||
-      memchr(self->rxbuf, SLIP_END, self->rxlen))
+  while (self->rxlen > 0 &&
+         (self->rxlen == sizeof(self->rxbuf) ||
+          memchr(self->rxbuf, SLIP_END, self->rxlen) != NULL))
     {
       slip_receive(self);
     }

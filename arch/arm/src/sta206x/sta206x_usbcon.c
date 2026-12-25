@@ -50,6 +50,9 @@
 
 #include "arm_internal.h"
 #include "chip.h"
+#ifdef CONFIG_STA206X_USBNET
+#  include <nuttx/net/usbslip.h>
+#endif
 
 #define U          STA_USB_BASE
 #define R8(o)      (*(volatile uint8_t  *)(U + (o)))
@@ -391,7 +394,7 @@ static void log_put(const char *buf, size_t len)
  * record (sta206x_crash.c), also from panic/FIQ context (no locks).
  */
 
-size_t sta206x_log_tail(FAR char *dst, size_t max)
+size_t nuvi_log_tail(FAR char *dst, size_t max)
 {
   uint32_t head = LOGH->head;
   uint32_t n = head < max ? head : max;
@@ -450,18 +453,49 @@ static void log_pump(void)
   INDEX = 0;
 }
 
+#ifdef CONFIG_STA206X_USBNET
+/* Like log_pump() for /dev/usbnet.  Leaves every other packet to the console
+ * so that neither can starve the other.
+ */
+
+static void net_pump(void)
+{
+  static bool turn;
+  uint8_t p[64];
+  int n;
+
+  INDEX = 1;
+  if (!(TXCSR & TXCSR_TXPKTRDY))
+    {
+      turn = !turn || LOGH->head == LOGH->sent;
+      n = turn ? usbslip_tx(p) : 0;
+      if (n > 0)
+        {
+          for (int i = 0; i < n; i++)
+            {
+              FIFO(1) = p[i];
+            }
+
+          TXCSR = TXCSR_MODE | TXCSR_TXPKTRDY;
+        }
+    }
+
+  INDEX = 0;
+}
+#endif
+
 #ifdef CONFIG_STA206X_USBDEV
-/* sta206x_usbdev.c owns the MUSB once g_sta206x_usbdev_owned is set
+/* musbdev.c owns the MUSB once g_musbdev_owned is set
  * (arm_usbinitialize).  From then on this file never touches the
  * controller; output goes to the driver's RAM log.
  */
 
-extern volatile int g_sta206x_usbdev_owned;
-void sta206x_usbdev_log(const char *buf, size_t len);
+extern volatile int g_musbdev_owned;
+void musbdev_log(const char *buf, size_t len);
 #endif
 
 #ifdef CONFIG_STA206X_USBDEV_ONDEMAND
-/* sta206x_usbdev.c gives the controller back (usbdev_unregister, IRQs
+/* musbdev.c gives the controller back (usbdev_unregister, IRQs
  * off).  It has been soft-disconnected long enough: forget the old
  * enumeration, restore the interrupt enables usbcon/the monitor had, and
  * connect again so the host enumerates 1209:0002 afresh.
@@ -498,7 +532,7 @@ void sta206x_usbcon_resume(uint8_t intrusbe, uint16_t intrtxe,
 void sta206x_usbcon_poll(void)
 {
 #ifdef CONFIG_STA206X_USBDEV
-  if (g_sta206x_usbdev_owned)
+  if (g_musbdev_owned)
     {
       return;                                    /* INTR* are read-to-clear */
     }
@@ -539,48 +573,40 @@ void sta206x_usbcon_poll(void)
   if (RXCSR & RXCSR_RXPKTRDY)
     {
       int n = RXCOUNT & 0x7f;
+      uint8_t p[64];
       int i;
+
+      n = n > 64 ? 64 : n;
+      for (i = 0; i < n; i++)
+        {
+          p[i] = FIFO(1);
+        }
 
       /* Escape hatch: the monitor's own 12-byte 'R' (reboot) command packet
        * ("R" 0 seq16 addr32=0 len32=0, as sent by `nuvimon reboot`) restarts
        * the monitor from the tick ISR, even if no task reads the console.
        */
 
-      if (n == 12)
+      if (n == 12 && p[0] == 'R' && p[1] == 0 && (p[4] | p[5] | p[6] |
+          p[7] | p[8] | p[9] | p[10] | p[11]) == 0)
         {
-          uint8_t p[12];
-          for (i = 0; i < 12; i++)
-            {
-              p[i] = FIFO(1);
-            }
+          up_systemreset();
+        }
 
-          if (p[0] == 'R' && p[1] == 0 && (p[4] | p[5] | p[6] | p[7] |
-              p[8] | p[9] | p[10] | p[11]) == 0)
-            {
-              up_systemreset();
-            }
-
-          for (i = 0; i < 12; i++)
-            {
-              unsigned int next = (g_rxhead + 1) % RXBUF_SIZE;
-              if (next != g_rxtail)
-                {
-                  g_rxbuf[g_rxhead] = p[i];
-                  g_rxhead = next;
-                }
-            }
-
+#ifdef CONFIG_STA206X_USBNET
+      if (usbslip_rx(p, n))
+        {
           n = 0;
         }
+#endif
 
       for (i = 0; i < n; i++)
         {
-          uint8_t c = FIFO(1);
           unsigned int next = (g_rxhead + 1) % RXBUF_SIZE;
 
           if (next != g_rxtail)
             {
-              g_rxbuf[g_rxhead] = c;
+              g_rxbuf[g_rxhead] = p[i];
               g_rxhead = next;
             }
         }
@@ -594,6 +620,10 @@ void sta206x_usbcon_poll(void)
     }
 
   INDEX = 0;
+#ifdef CONFIG_STA206X_USBNET
+  net_pump();
+  usbslip_poll();
+#endif
   log_pump();
 }
 
@@ -604,9 +634,9 @@ static void usbcon_write(const char *buf, size_t len)
   const struct mon_api *m = mon_api();
 
 #ifdef CONFIG_STA206X_USBDEV
-  if (g_sta206x_usbdev_owned)
+  if (g_musbdev_owned)
     {
-      sta206x_usbdev_log(buf, len);
+      musbdev_log(buf, len);
       return;
     }
 

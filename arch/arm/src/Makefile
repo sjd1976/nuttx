@@ -225,6 +225,9 @@ endif
 ifeq ($(CONFIG_ALLSYMS),y)
 EXTRA_LIBS += allsyms$(OBJEXT)
 endif
+ifeq ($(CONFIG_NUVI1390_SYMTAB),y)
+EXTRA_LIBS += nuvi_symtab$(OBJEXT)
+endif
 
 define LINK_ALLSYMS_KASAN
 	$(if $(CONFIG_ALLSYMS),
@@ -245,7 +248,19 @@ $(addsuffix .tmp,$(ARCHSCRIPT)): $(ARCHSCRIPT) $(TOPDIR)$(DELIM).config
 
 nuttx$(EXEEXT): $(HEAD_OBJ) $(LDEMPTY_OBJ) board$(DELIM)libboard$(LIBEXT) $(addsuffix .tmp,$(ARCHSCRIPT)) $(addprefix $(TOPDIR)$(DELIM)staging$(DELIM),$(LINKLIBS))
 	$(Q) echo "LD: nuttx"
-ifeq ($(CONFIG_ALLSYMS)$(CONFIG_MM_KASAN_GLOBAL),)
+ifeq ($(CONFIG_NUVI1390_SYMTAB),y)
+	$(Q) python3 $(TOPDIR)/tools/mksymtab_elf.py --stub dummy nuvi_symtab.tmp
+	$(Q) $(call COMPILE, nuvi_symtab.tmp, nuvi_symtab$(OBJEXT), -x c -fno-builtin -Wno-builtin-declaration-mismatch)
+	$(Q) $(LD) $(LDFLAGS) $(LIBPATHS) $(EXTRA_LIBPATHS) \
+		-o $(NUTTX) $(HEAD_OBJ) $(LDEMPTY_OBJ) $(EXTRA_OBJS) \
+		$(LDSTARTGROUP) $(LDLIBS) $(EXTRA_LIBS) $(LDENDGROUP)
+	$(Q) python3 $(TOPDIR)/tools/mksymtab_elf.py $(NUTTX) nuvi_symtab.tmp
+	$(Q) $(call COMPILE, nuvi_symtab.tmp, nuvi_symtab$(OBJEXT), -x c -fno-builtin -Wno-builtin-declaration-mismatch)
+	$(Q) $(call DELFILE, nuvi_symtab.tmp)
+	$(Q) $(LD) $(LDFLAGS) $(LIBPATHS) $(EXTRA_LIBPATHS) \
+		-o $(NUTTX) $(HEAD_OBJ) $(LDEMPTY_OBJ) $(EXTRA_OBJS) \
+		$(LDSTARTGROUP) $(LDLIBS) $(EXTRA_LIBS) $(LDENDGROUP)
+else ifeq ($(CONFIG_ALLSYMS)$(CONFIG_MM_KASAN_GLOBAL),)
 	$(Q) $(LD) $(LDFLAGS) $(LIBPATHS) $(EXTRA_LIBPATHS) \
 		-o $(NUTTX) $(HEAD_OBJ) $(LDEMPTY_OBJ) $(EXTRA_OBJS) \
 		$(LDSTARTGROUP) $(LDLIBS) $(EXTRA_LIBS) $(LDENDGROUP)
@@ -301,6 +316,7 @@ ifeq ($(BOARDMAKE),y)
 	$(Q) $(MAKE) -C board clean
 endif
 	$(call DELFILE, $(addsuffix .tmp,$(ARCHSCRIPT)))
+	$(call DELFILE, nuvi_symtab$(OBJEXT) nuvi_symtab.tmp)
 	$(call DELFILE, $(KBIN))
 	$(call DELFILE, $(BIN))
 ifneq ($(EXTRADELFILE),)

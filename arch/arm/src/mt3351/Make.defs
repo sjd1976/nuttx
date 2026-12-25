@@ -26,11 +26,11 @@ CHIP_CSRCS += mt3351_mmu.c
 endif
 
 ifeq ($(CONFIG_MT3351_FB),y)
-CHIP_CSRCS += mt3351_fb.c
+CHIP_CSRCS += nuvi_fb.c
 endif
 
 ifeq ($(CONFIG_MT3351_TOUCH),y)
-CHIP_CSRCS += mt3351_touch.c
+CHIP_CSRCS += mt3351_touch.c nuvi_touch.c
 endif
 
 CHIP_ASRCS += mt3351_earlyvec.S
@@ -43,5 +43,13 @@ CHIP_CSRCS += mt3351_sdcard.c
 endif
 
 ifeq ($(CONFIG_MT3351_USBDEV),y)
-CHIP_CSRCS += mt3351_usbdev.c
+CHIP_CSRCS += musbdev.c
+endif
+
+ifeq ($(CONFIG_MT3351_FWUPDATE),y)
+CHIP_CSRCS += nuvi_fwupdate.c
+endif
+
+ifeq ($(CONFIG_MT3351_CRASHLOG),y)
+CHIP_CSRCS += mt3351_crash.c nuvi_crash.c
 endif

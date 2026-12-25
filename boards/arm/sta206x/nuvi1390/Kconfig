@@ -5,4 +5,13 @@
 
 if ARCH_BOARD_NUVI1390
 comment "Garmin nuvi 1390 board options"
+
+config NUVI1390_SYMTAB
+	bool "Auto-generate full global symbol table for ELF / dlopen apps"
+	default n
+	depends on EXECFUNCS_HAVE_SYMTAB || LIBC_ELF_HAVE_SYMTAB
+	---help---
+		Generates g_nuvi_symtab[] and g_nuvi_nsymbols in a two-pass link
+		with symbolic references to all defined global functions, data
+		objects (including LVGL fonts), and libgcc helpers.
 endif

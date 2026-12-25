@@ -63,6 +63,22 @@
 #define MT3351_FB_WIDTH         480
 #define MT3351_FB_HEIGHT        272
 
+/* common/nuvi_fb.c: framebuffer address register, the loader's value and
+ * the uncached RAM it has to be in.
+ */
+
+#define NUVI_FB_ADDRREG         MT3351_LCD_L0ADDR
+#define NUVI_FB_DEFAULT         MT3351_FB_BASE
+#define NUVI_FB_RAMFIRST        0x11c00000
+#define NUVI_FB_RAMEND          0x12000000
+
+/* common/nuvi_crash.c: uncached RAM that survives a watchdog reset, after
+ * the profiler ring
+ */
+
+#define NUVI_CRASH_BASE         0x11e90000
+#define NUVI_CRASH_SIZE         0x00008000
+
 /* Debug progress squares on the framebuffer (mt3351_fbdbg.c) */
 
 #ifndef __ASSEMBLY__
@@ -80,6 +96,10 @@ void mt3351_gps_poll(void);
 int mt3351_backlight_initialize(void);
 void mt3351_backlight_set(int level);
 int mt3351_backlight_get(void);
+
+void mt3351_crash_early(void);
+void mt3351_crash_clean(void);
+int mt3351_crash_initialize(void);
 
 void mt3351_mmu_enable(void);
 void mt3351_dcache_clean_all(void);

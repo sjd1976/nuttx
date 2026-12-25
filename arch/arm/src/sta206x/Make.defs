@@ -13,7 +13,7 @@ CHIP_CSRCS  = sta206x_irq.c sta206x_timerisr.c sta206x_usbcon.c sta206x_reset.c
 CHIP_ASRCS  = sta206x_earlyvec.S
 
 ifeq ($(CONFIG_STA206X_WDOG),y)
-CHIP_CSRCS += sta206x_crash.c
+CHIP_CSRCS += sta206x_crash.c nuvi_crash.c
 endif
 
 ifeq ($(CONFIG_STA206X_IDLE_WFI),y)
@@ -21,11 +21,11 @@ CHIP_CSRCS += sta206x_idle.c
 endif
 
 ifeq ($(CONFIG_STA206X_FB),y)
-CHIP_CSRCS += sta206x_fb.c
+CHIP_CSRCS += nuvi_fb.c
 endif
 
 ifeq ($(CONFIG_STA206X_PMIC),y)
-CHIP_CSRCS += sta206x_pmic.c sta206x_touch.c sta206x_backlight.c sta206x_power.c
+CHIP_CSRCS += sta206x_pmic.c sta206x_touch.c nuvi_touch.c sta206x_backlight.c sta206x_power.c
 endif
 
 ifeq ($(CONFIG_STA206X_DCACHE),y)
@@ -56,7 +56,7 @@ CHIP_CSRCS += sta206x_rtc.c
 endif
 
 ifeq ($(CONFIG_STA206X_USBDEV),y)
-CHIP_CSRCS += sta206x_usbdev.c
+CHIP_CSRCS += musbdev.c
 endif
 
 ifeq ($(CONFIG_STA206X_GPS),y)
@@ -68,4 +68,8 @@ $(error CONFIG_STA206X_GPS: GPS images missing - run: python3 tools/extract_blob
 endif
 CFLAGS += -DSTA206X_GPS_IMGDIR=\"$(STA206X_GPS_IMGDIR)\"
 CHIP_CSRCS += sta206x_gps.c
+endif
+
+ifeq ($(CONFIG_STA206X_FWUPDATE),y)
+CHIP_CSRCS += nuvi_fwupdate.c
 endif

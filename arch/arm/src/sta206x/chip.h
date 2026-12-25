@@ -60,6 +60,18 @@
 
 #define STA_CRASH_BASE         0x03d80000
 #define STA_CRASH_SIZE         0x00008000
+#define NUVI_CRASH_BASE        STA_CRASH_BASE   /* common/nuvi_crash.c */
+#define NUVI_CRASH_SIZE        STA_CRASH_SIZE
+#define NUVI_CRASH_TASKHANG    1
+
+/* common/nuvi_fb.c: framebuffer address register, the loader's value and
+ * the uncached RAM it has to be in.
+ */
+
+#define NUVI_FB_ADDRREG        STA_LCD_UPBASE
+#define NUVI_FB_DEFAULT        STA_FB_BASE
+#define NUVI_FB_RAMFIRST       0x03e00000
+#define NUVI_FB_RAMEND         0x04000000
 
 #ifdef CONFIG_STA206X_WDOG
 /* arm_initialstate.c: threads start with FIQ unmasked, so the hang
@@ -86,8 +98,6 @@
 #include <stdbool.h>
 #include <stddef.h>
 void sta206x_mark(const char *m);
-size_t sta206x_log_tail(char *dst, size_t max);
-void sta206x_crash_record(const char *head);
 void sta206x_panic_boot(void) __attribute__((noreturn));
 void sta206x_wdog_disable(void);
 void sta206x_wdog_hold(bool hold);
