@@ -22,8 +22,8 @@
 
 /* /dev/usbnet: a SLIP byte stream in small USB packets, for an ESP32-S3 USB
  * host that shares its Wi-Fi (tools/esp32/nuvi-bridge).  The USB side is
- * sta206x_usbcon.c (beside the console, on the same endpoints) or
- * nuvi52_usbnet.c (an interface of its own).
+ * sta206x_usbcon.c or omap16xx_usbcon.c (beside the console, on the same
+ * endpoints) or nuvi52_usbnet.c (an interface of its own).
  *
  *   to the host:   'n' len 0 0        + len (0..60) bytes
  *   from the host: 0xf5 len flags 0x5a + len (0..60) bytes

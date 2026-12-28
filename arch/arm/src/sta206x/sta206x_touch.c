@@ -81,38 +81,72 @@ static bool ts_pendown(void)
   return g_pen;
 }
 
+/* Up to TS_TRIES triples: the first two that agree make the position.  One
+ * stray reading used to cost the whole sample (a third of them), which
+ * swallowed taps and tore gaps into strokes.
+ */
+
+#define TS_TRIES  4
+
 static bool ts_read(int *sx, int *sy)
 {
-  int x1 = 0, y1 = 0, z1 = 0, x2 = 0, y2 = 0, z2 = 0;
-  bool ok = ts_triple(&x1, &y1, &z1);
+  int x[TS_TRIES];
+  int y[TS_TRIES];
+  int n = 0;                                     /* firm readings */
+  int touched = 0;
+  bool good = false;
 
-  if (ok && z1 < Z_MIN)                          /* no pen: one triple is enough */
+  g_ts_dbg[5]++;
+  for (int i = 0; i < TS_TRIES && !good; i++)
     {
-      sta206x_pmic_touch_end();
-      g_ts_dbg[5]++;
-      g_ts_dbg[7]++;
-      g_pen = false;
-      return false;
+      int z;
+
+      if (!ts_triple(&x[n], &y[n], &z))
+        {
+          g_ts_dbg[9]++;
+          break;
+        }
+
+      if (z < Z_MIN)
+        {
+          if (i == 0 || i - touched > 0)         /* no pen, or lifting */
+            {
+              break;
+            }
+
+          continue;
+        }
+
+      touched++;
+      if (z < Z_POS_MIN)
+        {
+          continue;
+        }
+
+      for (int k = 0; k < n; k++)
+        {
+          if (abs(x[k] - x[n]) <= TS_TOL && abs(y[k] - y[n]) <= TS_TOL)
+            {
+              nuvi_touch_map(g_cal, x[k] + x[n], y[k] + y[n], sx, sy);
+              good = true;
+              break;
+            }
+        }
+
+      g_ts_dbg[0] = x[n];
+      g_ts_dbg[1] = y[n];
+      g_ts_dbg[2] = z;
+      n++;
     }
 
-  ok = ok && ts_triple(&x2, &y2, &z2);
-
   sta206x_pmic_touch_end();
-  g_ts_dbg[0] = x1; g_ts_dbg[1] = y1; g_ts_dbg[2] = z1; g_ts_dbg[3] = x2; g_ts_dbg[4] = y2;
-  g_ts_dbg[5]++;
-  g_pen = ok && z1 >= Z_MIN && z2 >= Z_MIN;
-  if (!ok) { g_ts_dbg[9]++; return false; }
-  if (!g_pen) { g_ts_dbg[7]++; return false; }
-  if (z1 < Z_POS_MIN || z2 < Z_POS_MIN) { g_ts_dbg[7]++; return false; }   /* pen still down */
-  if (abs(x1 - x2) > TS_TOL || abs(y1 - y2) > TS_TOL) { g_ts_dbg[8]++; return false; }
-  g_ts_dbg[6]++;
-
-  nuvi_touch_map(g_cal, x1 + x2, y1 + y2, sx, sy);
-  return true;
+  g_pen = touched >= 2;
+  g_ts_dbg[good ? 6 : g_pen ? 8 : 7]++;
+  return good;
 }
 
 #define TS_UP_POLLS     3                      /* light drags dip below Z_MIN for one poll */
-#define TS_IDLE_POLL_US 50000                  /* pen up: one X,Y,Z check */
+#define TS_IDLE_POLL_US 30000                  /* pen up: one X,Y,Z check */
 
 /* A point far from the previous one is held back once; it is accepted
  * only if the next sample lands near it (a real fast stroke), otherwise

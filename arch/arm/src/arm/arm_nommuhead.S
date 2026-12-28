@@ -168,6 +168,8 @@ __start:
 
 #if defined(CONFIG_ARCH_CHIP_STA206X)
 	bl		sta206x_earlyinit
+#elif defined(CONFIG_ARCH_CHIP_OMAP16XX)
+	bl		omap16xx_earlyinit
 #elif defined(CONFIG_ARCH_CHIP_MT3351)
 	/* MMU/D-cache, early vectors, console ring, debug watchdog: needed in
 	 * every configuration, not only with a serial console.

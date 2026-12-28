@@ -41,7 +41,7 @@
 #define CH_X      5
 #define CH_Y      1
 
-/* Max raw difference between the two X (and two Y) reads of one sample.
+/* Max raw difference within the middle half of the readings of one sample.
  * Was 8, which needed hard presses; light touches read noisier.
  * The lift-off filter now catches the stray samples a looser value lets in.
  */
@@ -107,14 +107,40 @@ static bool ts_pendown(void)
   return (getreg32(TS_CTL) & 2) != 0;
 }
 
-/* Sample X and Y twice; accept only if both reads agree (filters the
- * noisy samples taken while the pen is landing or lifting).
+/* One position = TS_N readings of each axis (about 1 ms): the middle half is
+ * averaged, which takes out single stray readings and most of the noise (one
+ * raw unit is 0.6 pixel).  Rejected if even the middle half does not agree
+ * (pen landing or lifting).
  */
+
+#define TS_N      8
+
+static bool ts_middle(uint16_t *v, int *sum)
+{
+  for (int i = 1; i < TS_N; i++)
+    {
+      uint16_t t = v[i];
+      int j = i;
+
+      for (; j > 0 && v[j - 1] > t; j--)
+        {
+          v[j] = v[j - 1];
+        }
+
+      v[j] = t;
+    }
+
+  *sum = (v[2] + v[3] + v[4] + v[5] + 1) / 2;    /* = sum of two readings */
+  return v[5] - v[2] <= TS_TOL;
+}
 
 static bool ts_read(int *sx, int *sy)
 {
-  uint16_t x1, y1, x2, y2;
-  bool ok;
+  uint16_t x[TS_N];
+  uint16_t y[TS_N];
+  bool ok = true;
+  int xs;
+  int ys;
 
   if (!ts_pendown())
     {
@@ -122,16 +148,19 @@ static bool ts_read(int *sx, int *sy)
     }
 
   nxmutex_lock(&g_mt3351_adclock);
-  ok = ts_channel(CH_X, &x1) && ts_channel(CH_Y, &y1) &&
-       ts_channel(CH_X, &x2) && ts_channel(CH_Y, &y2);
+  for (int i = 0; ok && i < TS_N; i++)
+    {
+      ok = ts_channel(CH_X, &x[i]) && ts_channel(CH_Y, &y[i]);
+    }
+
   nxmutex_unlock(&g_mt3351_adclock);
 
-  if (!ok || abs(x1 - x2) > TS_TOL || abs(y1 - y2) > TS_TOL || !ts_pendown())
+  if (!ok || !ts_middle(x, &xs) || !ts_middle(y, &ys) || !ts_pendown())
     {
       return false;
     }
 
-  nuvi_touch_map(g_cal, x1 + x2, y1 + y2, sx, sy);
+  nuvi_touch_map(g_cal, xs, ys, sx, sy);
   return true;
 }
 

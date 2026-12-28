@@ -1627,8 +1627,8 @@ int sta206x_bc5_initialize(void)
   up_enable_irq(STA206X_IRQ_UART3);
   putreg32(RST, GPIO1 + 0x08);
 
-  kthread_create("bc5", 120, 2048, bc5_thread, NULL);
-  kthread_create("bc5setup", 100, 2048, bc5_setup, NULL);
+  kthread_create("bc5", 120, 4096, bc5_thread, NULL);
+  kthread_create("bc5setup", 100, 4096, bc5_setup, NULL);
   register_driver("/dev/btvm", &g_btvm_fops, 0666, NULL);
   register_driver("/dev/btspp", &g_btspp_fops, 0666, NULL);
   return register_driver("/dev/bc5", &g_bc5_fops, 0666, NULL);

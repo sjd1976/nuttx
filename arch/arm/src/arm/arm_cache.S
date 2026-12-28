@@ -113,6 +113,10 @@ up_coherent_dcache:
 	blo		1b
 	mov		r0, #0
 	mcr		p15, 0, r0, c7, c10, 4		/* Drain WB */
+#ifdef CONFIG_ARCH_ARM1136J
+	mcr		p15, 0, r0, c7, c5, 6		/* Flush branch targets */
+	mcr		p15, 0, r0, c7, c5, 4		/* Flush prefetched code */
+#endif
 	mov		pc, lr
 	.size	up_coherent_dcache, .-up_coherent_dcache
 

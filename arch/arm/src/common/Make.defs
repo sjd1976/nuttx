@@ -74,3 +74,6 @@ endif
 
 CMN_ASRCS += fork.S
 
+ifeq ($(CONFIG_NUVI_SYMTAB),y)
+CMN_CSRCS += nuvi_exports.c
+endif

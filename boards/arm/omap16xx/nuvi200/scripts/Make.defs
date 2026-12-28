@@ -1,0 +1,9 @@
+############################################################################
+# boards/arm/omap16xx/nuvi200/scripts/Make.defs
+#
+# SPDX-License-Identifier: Apache-2.0
+#
+# Compiler flags and linker script are those of the nuvi 350.
+############################################################################
+
+include $(TOPDIR)/boards/arm/omap16xx/nuvi350/scripts/Make.defs

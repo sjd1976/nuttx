@@ -331,6 +331,16 @@ config ARCH_CHIP_STA206X
 		in the Garmin nuvi 1390.  Runs MMU off, started from RAM by the
 		nuvi1390 m4 monitor.
 
+config ARCH_CHIP_OMAP16XX
+	bool "TI OMAP16xx (OMAP1)"
+	select ARCH_ARM926EJS
+	select ARCH_HAVE_LOWVECTORS
+	select ARCH_HAVE_RESET
+	---help---
+		TI OMAP1 (OMAP16xx) SoC (ARM926EJ-S r0p3) as used in the Garmin
+		nuvi 350.  Flat MMU map set up by the chip code, started from RAM
+		by the nuvi350 USB monitor.
+
 config ARCH_CHIP_LPC43XX
 	bool "NXP LPC43XX"
 	select ARCH_CORTEXM4
@@ -1105,7 +1115,7 @@ config ARCH_ARM926EJS
 	select ARCH_DCACHE
 	select ARCH_ICACHE
 	select ARCH_HAVE_MMU
-	select ARCH_USE_MMU if !ARCH_CHIP_STA206X
+	select ARCH_USE_MMU if !ARCH_CHIP_STA206X && !ARCH_CHIP_OMAP16XX
 	select LIBC_ATOMIC_IRQ
 	---help---
 		Arm926EJ-S is the entry point processor capable of supporting full
@@ -1467,6 +1477,7 @@ config ARCH_CHIP
 	default "lpc31xx"	if ARCH_CHIP_LPC31XX
 	default "mt3351"	if ARCH_CHIP_MT3351
 	default "sta206x"	if ARCH_CHIP_STA206X
+	default "omap16xx"	if ARCH_CHIP_OMAP16XX
 	default "lpc43xx"	if ARCH_CHIP_LPC43XX
 	default "lpc54xx"	if ARCH_CHIP_LPC54XX
 	default "max326xx"	if ARCH_CHIP_MAX326XX
@@ -1962,6 +1973,9 @@ endif
 if ARCH_CHIP_STA206X
 source "arch/arm/src/sta206x/Kconfig"
 endif
+if ARCH_CHIP_OMAP16XX
+source "arch/arm/src/omap16xx/Kconfig"
+endif
 if ARCH_CHIP_LPC43XX
 source "arch/arm/src/lpc43xx/Kconfig"
 endif
@@ -2155,3 +2169,12 @@ if ARCH_CHIP_MCX_NXXX
 source "arch/arm/src/mcx-nxxx/Kconfig"
 endif
 endif # ARCH_ARM
+
+config NUVI_SYMTAB
+	bool "Symbol table of the whole image for programs on the drive (nuvi)"
+	default n
+	depends on EXECFUNCS_HAVE_SYMTAB || LIBC_ELF_HAVE_SYMTAB
+	---help---
+		Generates g_nuvi_symtab[] and g_nuvi_nsymbols in a two-pass link
+		with symbolic references to all defined global functions, data
+		objects (including LVGL fonts), and libgcc helpers.

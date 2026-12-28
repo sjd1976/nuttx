@@ -159,10 +159,10 @@ void board_late_initialize(void)
     }
 #endif
 
-#ifdef CONFIG_NUVI1390_SYMTAB
+#ifdef CONFIG_NUVI_SYMTAB
   {
-    void nuvi1390_keep_exports(void);
-    nuvi1390_keep_exports();
+    void nuvi_keep_exports(void);
+    nuvi_keep_exports();
   }
 #endif
 

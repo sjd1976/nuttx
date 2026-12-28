@@ -49,6 +49,12 @@ void board_late_initialize(void)
 {
   int ret;
 
+#ifdef CONFIG_NUVI_SYMTAB
+  void nuvi_keep_exports(void);
+
+  nuvi_keep_exports();
+#endif
+
   mt3351_fbdbg(5, 0x8410);                       /* grey: board late init */
 
 #ifdef CONFIG_VIDEO_FB

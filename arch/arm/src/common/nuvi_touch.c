@@ -41,8 +41,8 @@ void nuvi_touch_map(FAR const int32_t *cal, int xsum, int ysum,
   int32_t y = (int32_t)(((int64_t)cal[3] * X + (int64_t)cal[4] * Y +
                          cal[5]) >> 16);
 
-  *sx = x < 0 ? 0 : x > 479 ? 479 : x;
-  *sy = y < 0 ? 0 : y > 271 ? 271 : y;
+  *sx = x < 0 ? 0 : x >= NUVI_TOUCH_XRES ? NUVI_TOUCH_XRES - 1 : x;
+  *sy = y < 0 ? 0 : y >= NUVI_TOUCH_YRES ? NUVI_TOUCH_YRES - 1 : y;
 }
 
 static void ts_report(uint8_t flags, int x, int y)
@@ -295,8 +295,8 @@ int nuvi_touch_register(FAR const struct nuvi_touch_ops_s *ops)
   g_ops = ops;
   memset(&g_lower, 0, sizeof(g_lower));
   g_lower.maxpoint = 1;
-  g_lower.xres     = 480;
-  g_lower.yres     = 272;
+  g_lower.xres     = NUVI_TOUCH_XRES;
+  g_lower.yres     = NUVI_TOUCH_YRES;
   g_lower.control  = ts_control;
 
   ret = touch_register(&g_lower, "/dev/input0", 8);

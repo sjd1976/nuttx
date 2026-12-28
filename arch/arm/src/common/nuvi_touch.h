@@ -11,6 +11,16 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+/* Screen size in pixels */
+
+#ifdef CONFIG_ARCH_CHIP_OMAP16XX
+#  define NUVI_TOUCH_XRES 320
+#  define NUVI_TOUCH_YRES 240
+#else
+#  define NUVI_TOUCH_XRES 480
+#  define NUVI_TOUCH_YRES 272
+#endif
+
 struct nuvi_touch_ops_s
 {
   FAR int32_t *cal;                  /* 6 x 16.16, TSIOC_SETCALIB/GETCALIB */

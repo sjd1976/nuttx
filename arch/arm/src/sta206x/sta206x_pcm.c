@@ -36,15 +36,12 @@
 #include <nuttx/wqueue.h>
 #include <nuttx/fs/fs.h>
 #include <nuttx/fs/ioctl.h>
+#include <nuttx/audio/nuvi_pcm.h>
 
 #include "arm_internal.h"
 #include "chip.h"
 #include "sta206x_bc5.h"
 
-#define PCMIOC_SETRATE  _AUDIOIOC(0x70)
-#define PCMIOC_SETVOL   _AUDIOIOC(0x71)
-#define PCMIOC_DRAIN    _AUDIOIOC(0x72)
-#define PCMIOC_CALL     _AUDIOIOC(0x73)   /* arg 1 = phone call audio, 0 = back */
 
 #define MSP           0x101f9000u
 #define MSP_DR        (MSP + 0x00)

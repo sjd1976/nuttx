@@ -1,0 +1,102 @@
+#
+# For a description of the syntax of this configuration file,
+# see the file kconfig-language.txt in the NuttX tools repository.
+#
+
+comment "OMAP16xx Configuration Options"
+
+config OMAP16XX_WDOG_SEC
+	int "Watchdog: reset the unit if the tick stops for N seconds (0 = off)"
+	default 10
+	range 0 30
+	---help---
+		Arms the 32 kHz watchdog at boot and feeds it from the timer
+		interrupt.  A crash or a hang with interrupts off then restarts the
+		unit, and the loader starts the monitor from the SD card again.
+
+config OMAP16XX_CRASHLOG
+	bool "Crash log (/dev/crash, /mnt/sd/crash.txt)"
+	default n
+	depends on OMAP16XX_WDOG_SEC > 0
+	---help---
+		A crash, or a hang that ends in a watchdog reset, leaves a record
+		in RAM; the next boot appends it to the card.  Needs
+		BOARD_CRASHDUMP_CUSTOM and BOARD_RESET_ON_ASSERT=2.
+
+config OMAP16XX_WARM_LOADER
+	bool "Reset returns to the USB loader without restarting the SoC"
+	default n
+	---help---
+		For the nuvi 200: after a real reset with a PC connected its stock
+		software stays in USB drive mode and does not start our loader.
+		The PC tool leaves a fresh copy of the loader at OMAP_WARM_BASE;
+		a requested reset copies it to its place and jumps to it.  Without
+		a valid copy, and after a hang, the watchdog resets as usual.
+
+config OMAP16XX_FB
+	bool "Framebuffer /dev/fb0 (320x240 RGB565, as set up by the loader)"
+	default n
+	depends on VIDEO_FB
+	select FB_UPDATE
+
+config OMAP16XX_TOUCH
+	bool "Resistive touchscreen /dev/input0 (TSC2046)"
+	default n
+	depends on INPUT
+	select INPUT_TOUCHSCREEN
+
+config OMAP16XX_TOUCH_ADC
+	bool "Panel on the internal A/D converter (nuvi 200)"
+	default n
+	depends on OMAP16XX_TOUCH
+	---help---
+		The nuvi 200 has no touch controller chip: GPIOs drive the panel and
+		the converter of the SoC reads it.
+
+config OMAP16XX_TOUCH_ADC_ZIN
+	int "Converter input for the contact measurement (2 or 3)"
+	default 3
+	range 2 3
+	depends on OMAP16XX_TOUCH_ADC
+
+config OMAP16XX_USBNET
+	bool "Network link beside the USB console (/dev/usbnet)"
+	default n
+	depends on NET_SLIP
+	select NET_USBSLIP
+	---help---
+		SLIP byte stream on the console's own USB endpoints, for an
+		ESP32-S3 USB host that shares its Wi-Fi (tools/esp32/nuvi-bridge).
+		The board registers it as sl0.
+
+config OMAP16XX_BACKLIGHT
+	bool "Backlight /dev/backlight (PWM timer 3)"
+	default n
+
+config OMAP16XX_POWER
+	bool "Battery, power button, power off: /dev/power"
+	default n
+	depends on ARCH_BOARD_NUVI200 || (OMAP16XX_TOUCH && !OMAP16XX_TOUCH_ADC)
+	---help---
+		Also keeps the charger off outside a safe temperature window.
+
+config OMAP16XX_RTC
+	bool "Real-time clock"
+	default n
+	depends on OMAP16XX_SDCARD && SCHED_LPWORK
+	select RTC
+	select RTC_DATETIME
+
+config OMAP16XX_SDCARD
+	bool "SD card /dev/mmcsd0, mounted at /mnt/sd"
+	default n
+	depends on FS_FAT
+
+config OMAP16XX_GPS
+	bool "GPS receiver byte stream /dev/gps0"
+	default n
+
+config OMAP16XX_PCM
+	bool "Sound /dev/audio0 (16-bit mono PCM)"
+	default n
+	depends on SCHED_HPWORK

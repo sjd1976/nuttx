@@ -48,9 +48,24 @@
 #include "chip.h"
 #include "nuvi_crash.h"
 
+/* The record is written from the init thread.  Opening a file takes about
+ * 2.3 KB of stack with long names; an overflow here restarts the unit at
+ * every boot.
+ */
+
+#if defined(CONFIG_FAT_LFN) && CONFIG_FAT_MAXFNAME > 64 && \
+    (CONFIG_BOARD_INITTHREAD_STACKSIZE < 4096 || \
+     CONFIG_DEFAULT_TASK_STACKSIZE < 4096)
+#  error "stacks too small for long file names (see launcher.config)"
+#endif
+
 #define CRASH_MAGIC     0x48535243u              /* "CRSH" */
 #define CRASH_LOGGED    0x00000001u              /* already in crash.txt */
-#define CRASH_FILE      "/mnt/garmin/crash.txt"
+#ifdef NUVI_CRASH_FILE
+#  define CRASH_FILE    NUVI_CRASH_FILE
+#else
+#  define CRASH_FILE    "/mnt/garmin/crash.txt"
+#endif
 
 struct crash_hdr_s
 {

@@ -192,6 +192,22 @@ config ARCH_BOARD_NUVI1390
 		Garmin nuvi 1390: ARM926 @351 MHz, 64 MB RAM, 480x272 touch LCD.
 		NuttX is started from RAM via the m4 USB monitor; console over USB.
 
+config ARCH_BOARD_NUVI350
+	bool "Garmin nuvi 350 (TI OMAP16xx)"
+	depends on ARCH_CHIP_OMAP16XX
+	---help---
+		Garmin nuvi 350: ARM926, 32 MB RAM, 320x240 touch LCD.  NuttX is
+		started from RAM via the nuvi350 USB monitor; console over USB.
+
+config ARCH_BOARD_NUVI200
+	bool "Garmin nuvi 200 (TI OMAP16xx)"
+	depends on ARCH_CHIP_OMAP16XX
+	select OMAP16XX_WARM_LOADER
+	---help---
+		Garmin nuvi 200: SoC, RAM and screen size of the nuvi 350, other
+		touch panel, GPS receiver and power wiring.  Shares the source,
+		linker script and board.h of boards/arm/omap16xx/nuvi350.
+
 config ARCH_BOARD_C5471EVM
 	bool "Spectrum Digital C5471 evaluation board"
 	depends on ARCH_CHIP_C5471
@@ -4234,6 +4250,8 @@ config ARCH_BOARD
 	default "c5471evm"                     if ARCH_BOARD_C5471EVM
 	default "nuvi52"                       if ARCH_BOARD_NUVI52
 	default "nuvi1390"                     if ARCH_BOARD_NUVI1390
+	default "nuvi350"                      if ARCH_BOARD_NUVI350
+	default "nuvi200"                      if ARCH_BOARD_NUVI200
 	default "ci20"                         if ARCH_BOARD_CI20
 	default "circuit-express"              if ARCH_BOARD_CIRCUIT_EXPRESS
 	default "clicker2-stm32"               if ARCH_BOARD_CLICKER2_STM32
@@ -4715,6 +4733,12 @@ source "boards/arm/mt3351/nuvi52/Kconfig"
 endif
 if ARCH_BOARD_NUVI1390
 source "boards/arm/sta206x/nuvi1390/Kconfig"
+endif
+if ARCH_BOARD_NUVI350
+source "boards/arm/omap16xx/nuvi350/Kconfig"
+endif
+if ARCH_BOARD_NUVI200
+source "boards/arm/omap16xx/nuvi200/Kconfig"
 endif
 if ARCH_BOARD_CI20
 source "boards/mips/jz4780/ci20/Kconfig"

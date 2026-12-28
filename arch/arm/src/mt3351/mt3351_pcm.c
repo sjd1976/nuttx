@@ -35,6 +35,7 @@
 #include <nuttx/wqueue.h>
 #include <nuttx/fs/fs.h>
 #include <nuttx/fs/ioctl.h>
+#include <nuttx/audio/nuvi_pcm.h>
 
 #include "arm_internal.h"
 #include "chip.h"
@@ -60,9 +61,6 @@
 #define RING_SIZE     32768u
 #define LEAD          1024u                         /* bytes ahead after an underrun */
 
-#define PCMIOC_SETRATE  _AUDIOIOC(0x70)
-#define PCMIOC_SETVOL   _AUDIOIOC(0x71)
-#define PCMIOC_DRAIN    _AUDIOIOC(0x72)
 
 struct pcm_s
 {

@@ -1165,15 +1165,27 @@ static int fat_path2dirname(FAR const char **path,
        * is now NUL terminated as well.
        */
 
-      if (strlen((FAR const char *)dirinfo->fd_lfname) <= DIR_MAXFNAME + 1)
+      /* fd_lfname holds 16-bit characters with CONFIG_FAT_LFN_UTF8, so
+       * string functions must not be used on it: they saw a length of one
+       * and every new name was cut to its first letter.
+       */
+
+      char name[DIR_MAXFNAME + 2];
+      int len;
+
+      for (len = 0; len < sizeof(name) && dirinfo->fd_lfname[len] != '\0' &&
+                    dirinfo->fd_lfname[len] < 0x7f; len++)
+        {
+          name[len] = (char)dirinfo->fd_lfname[len];
+        }
+
+      if (len < sizeof(name) && dirinfo->fd_lfname[len] == '\0')
         {
           /* Get short file name for given path */
 
-          char name[DIR_MAXFNAME + 2];
-          FAR const char *tmp;
+          FAR const char *tmp = name;
 
-          strlcpy(name, (FAR const char *)dirinfo->fd_lfname, sizeof(name));
-          tmp = (FAR const char *)name;
+          name[len] = '\0';
           if (fat_parsesfname(&tmp, dirinfo, NULL) != OK)
             {
               /* The name fits the short form's length but cannot be

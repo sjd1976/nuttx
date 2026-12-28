@@ -1,5 +1,5 @@
 /****************************************************************************
- * boards/arm/sta206x/nuvi1390/src/nuvi1390_exports.c
+ * arch/arm/src/common/nuvi_exports.c
  *
  * SPDX-License-Identifier: Apache-2.0
  *
@@ -10,7 +10,7 @@
 
 #include <nuttx/config.h>
 
-#ifdef CONFIG_NUVI1390_SYMTAB
+#ifdef CONFIG_NUVI_SYMTAB
 
 #include <arpa/inet.h>
 #include <dirent.h>
@@ -213,9 +213,10 @@ static const void * const g_keep_exports[] =
   (const void *)sqrtf,
   (const void *)fabsf,
   (const void *)floorf,
+  (const void *)atan2f,
 };
 
-void nuvi1390_keep_exports(void)
+void nuvi_keep_exports(void)
 {
   static volatile const void *sink;
 
@@ -227,4 +228,4 @@ void nuvi1390_keep_exports(void)
   sink = g_keep_exports;
 }
 
-#endif /* CONFIG_NUVI1390_SYMTAB */
+#endif /* CONFIG_NUVI_SYMTAB */

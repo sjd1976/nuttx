@@ -1,0 +1,59 @@
+############################################################################
+# arch/arm/src/omap16xx/Make.defs
+#
+# SPDX-License-Identifier: Apache-2.0
+#
+############################################################################
+
+include arm/Make.defs
+
+HEAD_ASRC  = arm_nommuhead.S
+
+CHIP_CSRCS  = omap16xx_boot.c omap16xx_irq.c omap16xx_timerisr.c
+CHIP_CSRCS += omap16xx_wdog.c omap16xx_usbcon.c
+CHIP_ASRCS  = omap16xx_earlyvec.S
+
+ifeq ($(CONFIG_OMAP16XX_CRASHLOG),y)
+CHIP_CSRCS += omap16xx_crash.c nuvi_crash.c
+endif
+
+ifeq ($(CONFIG_OMAP16XX_FB),y)
+CHIP_CSRCS += omap16xx_fb.c
+endif
+
+ifeq ($(CONFIG_OMAP16XX_TOUCH),y)
+CHIP_CSRCS += nuvi_touch.c
+ifeq ($(CONFIG_OMAP16XX_TOUCH_ADC),y)
+CHIP_CSRCS += omap16xx_touch_adc.c
+else
+CHIP_CSRCS += omap16xx_touch.c
+endif
+endif
+
+ifeq ($(CONFIG_OMAP16XX_BACKLIGHT),y)
+CHIP_CSRCS += omap16xx_backlight.c
+endif
+
+ifeq ($(CONFIG_OMAP16XX_POWER),y)
+ifeq ($(CONFIG_ARCH_BOARD_NUVI200),y)
+CHIP_CSRCS += omap16xx_power200.c
+else
+CHIP_CSRCS += omap16xx_power.c
+endif
+endif
+
+ifeq ($(CONFIG_OMAP16XX_RTC),y)
+CHIP_CSRCS += omap16xx_rtc.c
+endif
+
+ifeq ($(CONFIG_OMAP16XX_SDCARD),y)
+CHIP_CSRCS += omap16xx_sdcard.c
+endif
+
+ifeq ($(CONFIG_OMAP16XX_GPS),y)
+CHIP_CSRCS += omap16xx_gps.c
+endif
+
+ifeq ($(CONFIG_OMAP16XX_PCM),y)
+CHIP_CSRCS += omap16xx_pcm.c
+endif

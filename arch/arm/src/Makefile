@@ -225,7 +225,7 @@ endif
 ifeq ($(CONFIG_ALLSYMS),y)
 EXTRA_LIBS += allsyms$(OBJEXT)
 endif
-ifeq ($(CONFIG_NUVI1390_SYMTAB),y)
+ifeq ($(CONFIG_NUVI_SYMTAB),y)
 EXTRA_LIBS += nuvi_symtab$(OBJEXT)
 endif
 
@@ -248,7 +248,7 @@ $(addsuffix .tmp,$(ARCHSCRIPT)): $(ARCHSCRIPT) $(TOPDIR)$(DELIM).config
 
 nuttx$(EXEEXT): $(HEAD_OBJ) $(LDEMPTY_OBJ) board$(DELIM)libboard$(LIBEXT) $(addsuffix .tmp,$(ARCHSCRIPT)) $(addprefix $(TOPDIR)$(DELIM)staging$(DELIM),$(LINKLIBS))
 	$(Q) echo "LD: nuttx"
-ifeq ($(CONFIG_NUVI1390_SYMTAB),y)
+ifeq ($(CONFIG_NUVI_SYMTAB),y)
 	$(Q) python3 $(TOPDIR)/tools/mksymtab_elf.py --stub dummy nuvi_symtab.tmp
 	$(Q) $(call COMPILE, nuvi_symtab.tmp, nuvi_symtab$(OBJEXT), -x c -fno-builtin -Wno-builtin-declaration-mismatch)
 	$(Q) $(LD) $(LDFLAGS) $(LIBPATHS) $(EXTRA_LIBPATHS) \
