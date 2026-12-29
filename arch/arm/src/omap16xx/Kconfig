@@ -83,7 +83,7 @@ config OMAP16XX_POWER
 config OMAP16XX_RTC
 	bool "Real-time clock"
 	default n
-	depends on OMAP16XX_SDCARD && SCHED_LPWORK
+	depends on (OMAP16XX_SDCARD || OMAP16XX_NAND) && SCHED_LPWORK
 	select RTC
 	select RTC_DATETIME
 
@@ -91,6 +91,24 @@ config OMAP16XX_SDCARD
 	bool "SD card /dev/mmcsd0, mounted at /mnt/sd"
 	default n
 	depends on FS_FAT
+
+config OMAP16XX_NAND
+	bool "Internal NAND config store /dev/mtdcfg (nuvi 200, phys 0x27..0x2e)"
+	default n
+	depends on ARCH_BOARD_NUVI200 && MTD
+	---help---
+		Strictly whitelisted raw-NAND MTD driver for the dual-boot nuvi 200
+		config partition (/mnt/cfg, 1 MiB LittleFS in phys blocks 0x27..0x2e).
+		Verifies dual200 (0x17) and NV20GARM (0x2f) before registering.
+
+config OMAP16XX_FWUPDATE
+	bool "In-OS Slot A self-update (/dev/fwupdate, nuvi 200)"
+	default n
+	depends on OMAP16XX_NAND
+	---help---
+		Exposes /dev/fwupdate to validate and write ONLY Slot A
+		(phys blocks 0x18..0x26, 1.875 MiB) with NV20NUTX CRC verification
+		and page-by-page read-back.
 
 config OMAP16XX_GPS
 	bool "GPS receiver byte stream /dev/gps0"

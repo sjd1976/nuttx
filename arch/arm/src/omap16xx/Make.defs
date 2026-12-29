@@ -50,6 +50,10 @@ ifeq ($(CONFIG_OMAP16XX_SDCARD),y)
 CHIP_CSRCS += omap16xx_sdcard.c
 endif
 
+ifeq ($(CONFIG_OMAP16XX_NAND),y)
+CHIP_CSRCS += omap16xx_nand.c
+endif
+
 ifeq ($(CONFIG_OMAP16XX_GPS),y)
 CHIP_CSRCS += omap16xx_gps.c
 endif

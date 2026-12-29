@@ -31,6 +31,9 @@
 #define YEAR_BASE   90                           /* struct tm years */
 #ifdef CONFIG_ARCH_BOARD_NUVI200                         /* may share a card with a 350 */
 #  define SAVE_PATH "/mnt/sd/nuvi200.clk"
+#  ifdef CONFIG_OMAP16XX_NAND
+#    define SAVE_PATH_CFG "/mnt/cfg/nuvi200.clk"
+#  endif
 #else
 #  define SAVE_PATH "/mnt/sd/nuvi350.clk"
 #endif
@@ -93,6 +96,14 @@ static void save_work(FAR void *arg)
   s.offset = g_offset;
   s.raw    = rtc_raw();
   s.check  = save_check(&s);
+#ifdef SAVE_PATH_CFG
+  if (file_open(&f, SAVE_PATH_CFG, O_WRONLY | O_CREAT | O_TRUNC, 0666) >= 0)
+    {
+      file_write(&f, &s, sizeof(s));
+      file_close(&f);
+      return;
+    }
+#endif
   if (file_open(&f, SAVE_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0666) >= 0)
     {
       file_write(&f, &s, sizeof(s));
@@ -141,8 +152,17 @@ void omap16xx_rtc_restore(void)
   struct timespec ts;
   uint32_t raw = rtc_raw();
   ssize_t n;
+  int ret = -ENOENT;
 
-  if (file_open(&f, SAVE_PATH, O_RDONLY) < 0)
+#ifdef SAVE_PATH_CFG
+  ret = file_open(&f, SAVE_PATH_CFG, O_RDONLY);
+#endif
+  if (ret < 0)
+    {
+      ret = file_open(&f, SAVE_PATH, O_RDONLY);
+    }
+
+  if (ret < 0)
     {
       return;
     }

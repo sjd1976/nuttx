@@ -67,6 +67,8 @@
  */
 
 #define OMAP_RAM_BASE        0x10000000
+#define OMAP_FWU_BUF         0x11c00000u
+#define OMAP_FWU_BUFSIZE     0x00200000u
 #define OMAP_RAM_NC          0x11e00000
 #define OMAP_RAM_END         0x12000000
 #define OMAP_VECTOR_RAM      OMAP_RAM_NC
@@ -106,6 +108,7 @@
 #ifndef __ASSEMBLY__
 void omap16xx_wdog_start(uint32_t ms);
 void omap16xx_wdog_feed(void);
+void omap16xx_reboot_boot(void);
 void omap16xx_usbcon_init(void);
 void omap16xx_usbcon_poll(void);
 int omap16xx_touch_initialize(void);
@@ -113,6 +116,7 @@ int omap16xx_touch_aux(uint8_t cmd);
 int omap16xx_backlight_initialize(void);
 int omap16xx_power_initialize(void);
 int omap16xx_sdcard_initialize(void);
+int omap16xx_nand_initialize(void);
 int omap16xx_gps_initialize(void);
 int omap16xx_pcm_initialize(void);
 void omap16xx_rtc_restore(void);

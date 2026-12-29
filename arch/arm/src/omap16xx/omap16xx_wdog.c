@@ -104,3 +104,16 @@ void up_systemreset(void)
     {
     }
 }
+
+void omap16xx_reboot_boot(void)
+{
+  up_irq_save();
+  putreg32(0, OMAP_LASTTICK + 20);              /* warm == 0 -> autoboot Slot A */
+#ifdef CONFIG_OMAP16XX_WARM_LOADER
+  warm_loader();
+#endif
+  omap16xx_wdog_start(100);
+  for (; ; )
+    {
+    }
+}

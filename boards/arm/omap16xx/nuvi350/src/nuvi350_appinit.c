@@ -107,6 +107,24 @@ void board_late_initialize(void)
     }
 #endif
 
+#ifdef CONFIG_OMAP16XX_NAND
+  if (omap16xx_nand_initialize() == OK)
+    {
+      ret = nx_mount("/dev/mtdcfg", "/mnt/cfg", "littlefs", 0, "autoformat");
+      if (ret < 0)
+        {
+          syslog(LOG_ERR, "mount /mnt/cfg failed: %d\n", ret);
+        }
+      else
+        {
+          syslog(LOG_INFO, "nand: /mnt/cfg mounted (littlefs)\n");
+#ifdef CONFIG_OMAP16XX_RTC
+          omap16xx_rtc_restore();
+#endif
+        }
+    }
+#endif
+
 #ifdef CONFIG_OMAP16XX_SDCARD
   if (omap16xx_sdcard_initialize() == OK)
     {
@@ -138,6 +156,11 @@ void board_late_initialize(void)
 #ifdef CONFIG_BOARDCTL_RESET
 int board_reset(int status)
 {
+  if (status == 9)
+    {
+      omap16xx_reboot_boot();
+    }
+
   up_systemreset();
   return 0;
 }
