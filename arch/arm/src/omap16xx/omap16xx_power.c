@@ -3,23 +3,20 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  *
- * Battery, charge enable, power button and power off of the nuvi 350.
+ * Power button, charger status and power off of the nuvi 350 and 200.  What
+ * measures the battery differs: omap16xx_power350.c, omap16xx_power200.c.
  *
- *   GPIO1.3   power button (0 = pressed)
- *   GPIO1.2   charge enable (1 = the charger may run; it works by itself)
- *   GPIO2.11  USB power present
- *   GPIO3.7   1-Wire line of the battery gauge, a DS2740 (current and
- *             accumulated charge only)
+ *   button    350: GPIO1.3, 200: GPIO3.0 (0 = pressed)
  *   GPIO4.8   power hold: 0 switches the unit off when on battery
- *   ADC ch 2  second supply input, 0 when not connected
- *   Touch controller: battery voltage / 4 and a temperature diode
- *
- * Charging is allowed between TEMP_MIN and TEMP_MAX like in the stock
- * firmware, and additionally stops above VMAX_MV and after CHG_MAX_S.
+ *   GPIO4.14  status output of the charger chip, which works by itself: low =
+ *             charging, high = finished, 1..2 Hz = temperature fault, 5..7 Hz
+ *             = battery fault.  Low and high seen on a 200; the 350 only
+ *             reports it (stat=), its gauge decides.
  *
  * /dev/power, read: one line "bat_mv= bat_pct= ext= chg_ma= key= presses=
- * longs= raw_mv= low= temp= chgen= gauge= acr_mah= chg= why= chg_s=
- * chg_now_ma=" (chg_ma < 0: discharging).
+ * longs= raw_mv= low= temp= chg= why= chg_s= stat=", then what only this unit
+ * has.  bat_pct=-1, temp=-99: not known.  chg: off, wait, pause, charge, full
+ * or fault.
  * write "off": switch off (returns with -EBUSY on external power).
  ****************************************************************************/
 
@@ -28,295 +25,130 @@
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
-#include <syslog.h>
 #include <unistd.h>
 
 #include <nuttx/arch.h>
+#include <nuttx/clock.h>
 #include <nuttx/fs/fs.h>
 #include <nuttx/irq.h>
 #include <nuttx/kthread.h>
-#include <nuttx/mutex.h>
 #include <nuttx/signal.h>
 
 #include "arm_internal.h"
 #include "chip.h"
+#include "omap16xx_power.h"
 
-#define G1           0xfffbe400
-#define G2           0xfffbec00
-#define G3           0xfffbb400
-#define G4           0xfffbbc00
-#define PIN_KEY      (1u << 3)                   /* G1 */
-#define PIN_CHGEN    (1u << 2)                   /* G1 */
-#define PIN_EXT      (1u << 11)                  /* G2 */
-#define PIN_OW       (1u << 7)                   /* G3 */
+#ifdef CONFIG_ARCH_BOARD_NUVI200
+#  define KEY_PORT   PWR_G3
+#  define PIN_KEY    (1u << 0)
+#else
+#  define KEY_PORT   PWR_G1
+#  define PIN_KEY    (1u << 3)
+#endif
+
 #define PIN_HOLD     (1u << 8)                   /* G4 */
-
-#define ADC_RESET    0xfffe6010
-#define ADC_RSTDONE  0xfffe6014
-#define ADC_STAT     0xfffe6018
-#define ADC_MODE     0xfffe601c
-#define ADC_CMD      0xfffe6020
-#define ADC_CLKDIV   0xfffe6024
-#define ADC_SETUP    0xfffe6030
-#define ADC_DATA     0xfffe6034
+#define PIN_STAT     (1u << 14)                  /* G4 */
 
 #define POLL_MS      20
 #define SHORT_MS     1000
 #define LONG_MS      1500
-#define TEMP_MIN     2                           /* C, as the stock firmware */
-#define TEMP_MAX     43
-#define TEMP_NONE    -99
-#define VMAX_MV      4260                        /* charger must stop at 4.2 V */
-#define VAGAIN_MV    4100
-#define CHG_MAX_S    (10 * 3600)
-#define AUX_BAT      0xa4                        /* touch controller inputs */
-#define AUX_TEMP0    0x84
-#define AUX_TEMP1    0xf4
-#define LOW_MV       3450
-#define LOW_MIN_MV   2500
-#define LOW_SECS     30
-#define OFF_SECS     15
+#define STAT_WINDOW  SEC2TICK(2)
 
-struct pwr_s
-{
-  int      mv;                                   /* filtered */
-  int      raw_mv;
-  int      pct;                                  /* -1 = not known yet */
-  int      ma;
-  int      temp;                                 /* C */
-  bool     gauge;                                /* gauge answers */
-  bool     ext;
-  bool     key;
-  bool     chgen;
-  uint32_t presses;
-  uint32_t longs;
-  int      low;
-  int      acr;                                  /* gauge counter, mAh */
-  int      chg_s;
-  bool     stop;                                 /* voltage or time limit */
-};
-
-static struct pwr_s g_pwr =
+struct pwr_s g_pwr =
 {
   .pct = -1,
-  .temp = TEMP_NONE
+  .temp = TEMP_NONE,
+  .chg = "off",
+  .why = "-"
 };
 
-/* 1-Wire, bit times as in the stock firmware */
+static bool g_key;
+static uint32_t g_presses;
+static uint32_t g_longs;
 
-static void ow_low(void)
+static bool key_down(void)
 {
-  putreg32(PIN_OW, G3 + OMAP_GPIO_CLR);
-  putreg32(getreg32(G3 + OMAP_GPIO_DIR) & ~PIN_OW, G3 + OMAP_GPIO_DIR);
+  return (getreg32(KEY_PORT + OMAP_GPIO_IN) & PIN_KEY) == 0;
 }
 
-/* Drive high for a moment before letting go: the pull-up alone is slow */
-
-static void ow_release(void)
+int pwr_curve(const struct pwr_curve_s *t, int mv)
 {
-  putreg32(PIN_OW, G3 + OMAP_GPIO_SET);
-  putreg32(getreg32(G3 + OMAP_GPIO_DIR) | PIN_OW, G3 + OMAP_GPIO_DIR);
-}
-
-static bool ow_in(void)
-{
-  return (getreg32(G3 + OMAP_GPIO_IN) & PIN_OW) != 0;
-}
-
-static void us(uint32_t n)
-{
-  uint32_t t = getreg32(OMAP_TIMER1_READ);
-  uint32_t load = getreg32(OMAP_TIMER1_LOAD) + 1;
-  uint32_t left = n * (OMAP_TIMER_HZ / 1000000);
-
-  while (left > 0)
+  if (mv <= t->mv)
     {
-      uint32_t u = getreg32(OMAP_TIMER1_READ);
-      uint32_t d = t >= u ? t - u : t + load - u;  /* counts down */
-
-      t = u;
-      left = d >= left ? 0 : left - d;
-    }
-}
-
-static bool ow_reset(void)
-{
-  irqstate_t flags;
-  bool present;
-
-  ow_low();
-  us(480);
-  flags = enter_critical_section();
-  ow_release();
-  us(70);
-  present = !ow_in();
-  leave_critical_section(flags);
-  us(410);
-  return present;
-}
-
-static int ow_bit(int b)
-{
-  irqstate_t flags = enter_critical_section();
-  int v;
-
-  ow_low();
-  us(b ? 5 : 61);
-  ow_release();
-  us(b ? 8 : 0);
-  v = ow_in();
-  leave_critical_section(flags);
-  us(b ? 56 : 11);
-  return v;
-}
-
-static uint8_t ow_byte(uint8_t out)
-{
-  uint8_t in = 0;
-
-  for (int i = 0; i < 8; i++)
-    {
-      in |= ow_bit((out >> i) & 1) << i;
+      return t->pct;
     }
 
-  return in;
-}
-
-static bool gauge_read(FAR uint8_t *buf, int reg, int n)
-{
-  bool some = false;
-
-  if (!ow_reset())
+  for (; t->pct < 100; t++)
     {
-      return false;
-    }
-
-  ow_byte(0xcc);                                 /* skip ROM */
-  ow_byte(0x69);                                 /* read data */
-  ow_byte(reg);
-  for (int i = 0; i < n; i++)
-    {
-      buf[i] = ow_byte(0xff);
-      some |= buf[i] != 0xff;
-    }
-
-  return some;
-}
-
-static int adc_read(int ch)
-{
-  putreg16(ch << 12 | 0x8000, ADC_CMD);
-  for (int i = 0; i < 100000; i++)
-    {
-      if ((getreg16(ADC_STAT) & 1) != 0)
+      if (mv < t[1].mv)
         {
-          return getreg16(ADC_DATA) & 0x3ff;
-        }
-    }
-
-  return -1;
-}
-
-static void adc_init(void)
-{
-  putreg16(2, ADC_RESET);
-  for (int i = 0; i < 100000 && (getreg16(ADC_RSTDONE) & 1) == 0; i++)
-    {
-    }
-
-  putreg16(getreg16(ADC_MODE) & 0xfffc, ADC_MODE);
-  putreg16(getreg16(ADC_SETUP) | 8, ADC_SETUP);
-  putreg16(0x40, ADC_CLKDIV);
-}
-
-/* Charge from the open circuit voltage of a lithium-ion cell */
-
-static int pct_from_mv(int mv)
-{
-  static const int16_t t[][2] =
-  {
-    {3300, 0}, {3500, 3}, {3600, 8}, {3690, 15}, {3740, 25}, {3780, 36},
-    {3830, 48}, {3900, 60}, {3980, 72}, {4070, 84}, {4150, 95}, {4190, 100}
-  };
-
-  for (unsigned i = 0; i < sizeof(t) / sizeof(t[0]); i++)
-    {
-      if (mv < t[i][0])
-        {
-          return i == 0 ? 0 : t[i - 1][1] + (mv - t[i - 1][0]) *
-                 (t[i][1] - t[i - 1][1]) / (t[i][0] - t[i - 1][0]);
+          return t->pct + (mv - t->mv) * (t[1].pct - t->pct) /
+                 (t[1].mv - t->mv);
         }
     }
 
   return 100;
 }
 
-static void battery_update(void)
+/* Level changes in 2 s: 1..2 Hz gives 4..8, 5..7 Hz gives 20..28 */
+
+static enum chgstat_e stat_from_edges(int edges, bool high)
 {
-  uint8_t r[4];
-  int v;
-  int t;
-
-  /* 1.5625 uV and 6.25 uVh steps over 20 mOhm */
-
-  g_pwr.gauge = gauge_read(r, 0x0e, sizeof(r));
-  g_pwr.ma = g_pwr.gauge ? (int16_t)(r[0] << 8 | r[1]) * 100 / 1280 : 0;
-  g_pwr.acr = g_pwr.gauge ? (int16_t)(r[2] << 8 | r[3]) * 10 / 32 : 0;
-
-  v = omap16xx_touch_aux(AUX_BAT);               /* -1 while touched */
-  if (v >= 0)
-    {
-      g_pwr.raw_mv = v * 4;
-      g_pwr.mv = g_pwr.mv == 0 ? g_pwr.raw_mv :
-                 (g_pwr.mv * 7 + g_pwr.raw_mv + 4) / 8;
-      g_pwr.pct = g_pwr.mv < LOW_MIN_MV ? -1 :
-                  pct_from_mv(g_pwr.mv - g_pwr.ma * 15 / 100);
-
-      t = omap16xx_touch_aux(AUX_TEMP0);
-      v = omap16xx_touch_aux(AUX_TEMP1);
-      if (t >= 0 && v >= 0)
-        {
-          t = (v - t) * 2573 / 1000 - 273;
-          g_pwr.temp = g_pwr.temp == TEMP_NONE ? t :
-                       (g_pwr.temp * 3 + t + 2) / 4;
-        }
-    }
-
-  if (!g_pwr.ext || g_pwr.mv < VAGAIN_MV)
-    {
-      g_pwr.stop = false;
-    }
-
-  g_pwr.chg_s = g_pwr.ma > 20 ? g_pwr.chg_s + 1 : 0;
-  if (g_pwr.raw_mv > VMAX_MV || g_pwr.chg_s > CHG_MAX_S)
-    {
-      g_pwr.stop = true;
-    }
-
-  g_pwr.chgen = !g_pwr.stop && g_pwr.temp >= TEMP_MIN &&
-                g_pwr.temp <= TEMP_MAX;
-  putreg32(PIN_CHGEN, G1 + (g_pwr.chgen ? OMAP_GPIO_SET : OMAP_GPIO_CLR));
+  return edges == 0 ? (high ? CHGSTAT_DONE : CHGSTAT_CHARGE) :
+         edges >= 3 && edges <= 10 ? CHGSTAT_TEMP :
+         edges >= 16 && edges <= 32 ? CHGSTAT_BATTERY : CHGSTAT_ODD;
 }
 
-/* USB, or the second input (reads 0 when open) */
+/* Two windows in a row must agree: a single change is no blinking */
 
-static bool ext_power(void)
+static void stat_poll(void)
 {
-  return (getreg32(G2 + OMAP_GPIO_IN) & PIN_EXT) != 0 || adc_read(2) > 300;
+  static bool last;
+  static int edges;
+  static clock_t start;
+  static enum chgstat_e before = CHGSTAT_WAIT;
+  bool high = (getreg32(PWR_G4 + OMAP_GPIO_IN) & PIN_STAT) != 0;
+  clock_t now = clock_systime_ticks();
+
+  if (!g_pwr.ext)
+    {
+      g_pwr.stat = CHGSTAT_WAIT;
+      before = CHGSTAT_WAIT;
+      edges = 0;
+      start = now;
+      last = high;
+      return;
+    }
+
+  edges += high != last;
+  last = high;
+  if (now - start >= STAT_WINDOW)
+    {
+      enum chgstat_e s = stat_from_edges(edges, high);
+
+      if (s == before)
+        {
+          g_pwr.stat = s;
+        }
+
+      before = s;
+      edges = 0;
+      start = now;
+    }
 }
 
 static void pwr_off(void)
 {
   sync();
-  while ((getreg32(G1 + OMAP_GPIO_IN) & PIN_KEY) == 0)
+  while (key_down())
     {
       nxsig_usleep(20000);                       /* wait for the button */
     }
 
   nxsig_usleep(100000);
   up_irq_save();
-  putreg32(2, OMAP_LASTTICK + 20);
-  putreg32(PIN_HOLD, G4 + OMAP_GPIO_CLR);
+  putreg32(2, OMAP_LASTTICK + 20);               /* no crash record */
+  putreg32(PIN_HOLD, PWR_G4 + OMAP_GPIO_CLR);
   for (; ; )
     {
     }
@@ -325,54 +157,36 @@ static void pwr_off(void)
 static int pwr_thread(int argc, FAR char *argv[])
 {
   int held = 0;
-  int secs = 0;
-  int lowsecs = 0;
 
   for (int n = 0; ; n++)
     {
-      bool key = (getreg32(G1 + OMAP_GPIO_IN) & PIN_KEY) == 0;
-
-      g_pwr.ext = ext_power();
-      if (key)
+      g_pwr.ext = pwr_board_ext();
+      g_key = key_down();
+      if (g_key)
         {
           held += POLL_MS;
           if (held == LONG_MS)
             {
-              g_pwr.longs++;
+              g_longs++;
             }
         }
       else
         {
           if (held > POLL_MS && held < SHORT_MS)
             {
-              g_pwr.presses++;
+              g_presses++;
             }
 
           held = 0;
         }
 
-      g_pwr.key = key;
-
+      stat_poll();
       if (n % (1000 / POLL_MS) == 0)
         {
-          battery_update();
-          secs++;
-
-          /* Empty battery: warn, then switch off before the pack does */
-
-          if (g_pwr.ext || g_pwr.mv >= LOW_MV || g_pwr.mv < LOW_MIN_MV ||
-              secs < 10)
+          pwr_board_update();
+          if (g_pwr.low < 0)
             {
-              lowsecs = 0;
-              g_pwr.low = 0;
-            }
-          else if (++lowsecs >= LOW_SECS)
-            {
-              g_pwr.low = LOW_SECS + OFF_SECS - lowsecs;
-              if (g_pwr.low <= 0)
-                {
-                  pwr_off();
-                }
+              pwr_off();
             }
         }
 
@@ -384,22 +198,24 @@ static int pwr_thread(int argc, FAR char *argv[])
 
 static ssize_t pwr_read(FAR struct file *filep, FAR char *buf, size_t len)
 {
+  static const char * const stats[] =
+  {
+    "wait", "low", "high", "slow", "fast", "odd"
+  };
+
   char tmp[320];
+  int low = g_pwr.low;
   int n = snprintf(tmp, sizeof(tmp),
                    "bat_mv=%d bat_pct=%d ext=%d chg_ma=%d key=%d "
                    "presses=%lu longs=%lu raw_mv=%d low=%d temp=%d "
-                   "chgen=%d gauge=%d acr_mah=%d chg=%s why=%s chg_s=%d "
-                   "chg_now_ma=%d\n",
-                   g_pwr.mv, g_pwr.pct, g_pwr.ext, g_pwr.ma, g_pwr.key,
-                   (unsigned long)g_pwr.presses, (unsigned long)g_pwr.longs,
-                   g_pwr.raw_mv, g_pwr.low, g_pwr.temp, g_pwr.chgen,
-                   g_pwr.gauge, g_pwr.acr,
-                   !g_pwr.ext ? "off" : !g_pwr.chgen ? "pause" :
-                   g_pwr.ma > 20 ? "charge" : "full",
-                   !g_pwr.ext || g_pwr.chgen ? "-" :
-                   g_pwr.stop ? "limit" : "temperature",
-                   g_pwr.chg_s, g_pwr.ma);
+                   "chg=%s why=%s chg_s=%d stat=%s",
+                   g_pwr.mv, g_pwr.pct, g_pwr.ext, g_pwr.ma, g_key,
+                   (unsigned long)g_presses, (unsigned long)g_longs,
+                   g_pwr.raw_mv, low < 0 ? 0 : low, g_pwr.temp, g_pwr.chg,
+                   g_pwr.why, g_pwr.chg_s, stats[g_pwr.stat]);
 
+  n += pwr_board_extra(tmp + n, sizeof(tmp) - n - 1);
+  tmp[n++] = '\n';
   if (filep->f_pos >= n)
     {
       return 0;
@@ -415,18 +231,28 @@ static ssize_t pwr_read(FAR struct file *filep, FAR char *buf, size_t len)
 static ssize_t pwr_write(FAR struct file *filep, FAR const char *buf,
                          size_t len)
 {
-  if (len < 3 || strncmp(buf, "off", 3) != 0)
+  char tmp[16];
+  int ret;
+
+  if (len >= 3 && strncmp(buf, "off", 3) == 0)
+    {
+      if (pwr_board_ext())
+        {
+          return -EBUSY;
+        }
+
+      pwr_off();
+    }
+
+  if (len >= sizeof(tmp))
     {
       return -EINVAL;
     }
 
-  if (g_pwr.ext)
-    {
-      return -EBUSY;
-    }
-
-  pwr_off();
-  return len;
+  memcpy(tmp, buf, len);
+  tmp[len] = '\0';
+  ret = pwr_board_write(tmp);
+  return ret < 0 ? ret : (ssize_t)len;
 }
 
 static const struct file_operations g_pwr_fops =
@@ -439,7 +265,12 @@ int omap16xx_power_initialize(void)
 {
   int ret;
 
-  adc_init();
+  ret = pwr_board_init();
+  if (ret < 0)
+    {
+      return ret;
+    }
+
   ret = kthread_create("power", 110, 2048, pwr_thread, NULL);
   if (ret < 0)
     {

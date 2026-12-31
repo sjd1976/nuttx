@@ -36,6 +36,9 @@
 #  endif
 #else
 #  define SAVE_PATH "/mnt/sd/nuvi350.clk"
+#  ifdef CONFIG_OMAP16XX_NAND
+#    define SAVE_PATH_CFG "/mnt/cfg/nuvi350.clk"
+#  endif
 #endif
 #define SAVE_MAGIC  0x334b4c43
 

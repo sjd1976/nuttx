@@ -198,9 +198,11 @@ config ARCH_BOARD_NUVI350
 	bool "Garmin nuvi 350 (TI OMAP16xx)"
 	depends on ARCH_CHIP_OMAP16XX
 	select FS_LINKS
+	select OMAP16XX_WARM_LOADER
 	---help---
 		Garmin nuvi 350: ARM926, 32 MB RAM, 320x240 touch LCD.  NuttX is
-		started from RAM via the nuvi350 USB monitor; console over USB.
+		started from the SD card, the flash or over USB by the program in
+		baremetal/nuvi350/monitor; console over USB.
 
 config ARCH_BOARD_NUVI200
 	bool "Garmin nuvi 200 (TI OMAP16xx)"

@@ -3,221 +3,158 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  *
- * nuvi 200 power: switch (GPIO3.0, 0 = pushed), external power (GPIO2.11,
- * 0 = present) and power hold (GPIO4.8).  The battery voltage comes from the
- * GPS receiver, whose service writes "bat MILLIVOLTS" here.  GPIO3.9 (USB
- * current or charging, not known) stays high as the loader leaves it.
+ * nuvi 200: battery readings (/dev/power itself: omap16xx_power.c).
  *
- * /dev/power: the line of omap16xx_power.c; write "off" to switch off
- * (-EBUSY on external power).
+ *   GPIO2.11  external power (0 = present)
+ *   GPIO3.9   stays high as the loader leaves it (probably USB current)
+ *
+ * Only the GPS receiver can measure the battery: its service writes "bat
+ * MILLIVOLTS" and "temp CELSIUS" to /dev/power.  There is no gauge, and no
+ * way to stop the charger: chg= is what its status output says.
  ****************************************************************************/
 
 #include <nuttx/config.h>
 
 #include <errno.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
-#include <nuttx/arch.h>
 #include <nuttx/clock.h>
-#include <nuttx/fs/fs.h>
-#include <nuttx/irq.h>
-#include <nuttx/kthread.h>
-#include <nuttx/signal.h>
 
 #include "arm_internal.h"
 #include "chip.h"
+#include "omap16xx_power.h"
 
-#define G2           0xfffbec00
-#define G3           0xfffbb400
-#define G4           0xfffbbc00
-#define PIN_KEY      (1u << 0)                   /* G3 */
 #define PIN_NOEXT    (1u << 11)                  /* G2 */
+#define PIN_KEY      (1u << 0)                   /* G3 */
 #define PIN_HOLD     (1u << 8)                   /* G4 */
+#define STALE        SEC2TICK(11 * 60)           /* measured every 10 min */
 
-#define POLL_MS      20
-#define SHORT_MS     1000
-#define LONG_MS      1500
-#define BAT_STALE    SEC2TICK(11 * 60)           /* measured every 10 min */
+/* Measured, not open circuit: two runs from full to empty with screen and
+ * GPS on, as whenever there is a reading.  Percent = time left.
+ */
 
-static bool g_key;
-static uint32_t g_presses;
-static uint32_t g_longs;
+static const struct pwr_curve_s g_curve[] =
+{
+  {3074, 0}, {3102, 5}, {3129, 10}, {3183, 20}, {3237, 30}, {3294, 40},
+  {3359, 50}, {3427, 60}, {3499, 70}, {3585, 80}, {3706, 90}, {3760, 95},
+  {3846, 100}
+};
+
 static int g_mv;
+static int g_temp = TEMP_NONE;
 static clock_t g_mv_time;
+static clock_t g_temp_time;
 
-static bool ext_power(void)
+bool pwr_board_ext(void)
 {
-  return (getreg32(G2 + OMAP_GPIO_IN) & PIN_NOEXT) == 0;
+  return (getreg32(PWR_G2 + OMAP_GPIO_IN) & PIN_NOEXT) == 0;
 }
 
-static bool key_down(void)
+void pwr_board_update(void)
 {
-  return (getreg32(G3 + OMAP_GPIO_IN) & PIN_KEY) == 0;
-}
+  static bool ext;
+  clock_t now = clock_systime_ticks();
 
-static int pct_from_mv(int mv)
-{
-  static const int16_t t[][2] =
-  {
-    {3300, 0}, {3500, 3}, {3600, 8}, {3690, 15}, {3740, 25}, {3780, 36},
-    {3830, 48}, {3900, 60}, {3980, 72}, {4070, 84}, {4150, 95}, {4190, 100}
-  };
-
-  for (unsigned i = 0; i < sizeof(t) / sizeof(t[0]); i++)
+  if (g_pwr.ext != ext)
     {
-      if (mv < t[i][0])
+      ext = g_pwr.ext;
+      g_mv = 0;                                  /* supply, not battery */
+    }
+
+  if (now - g_mv_time >= STALE)
+    {
+      g_mv = 0;
+    }
+
+  if (now - g_temp_time >= STALE)
+    {
+      g_temp = TEMP_NONE;
+    }
+
+  g_pwr.mv = g_mv;
+  g_pwr.raw_mv = g_mv;
+  g_pwr.temp = g_temp;
+  g_pwr.why = "-";
+  if (!ext)
+    {
+      g_pwr.chg = "off";
+      g_pwr.pct = g_mv > 0 ? pwr_curve(g_curve, g_mv) : -1;
+    }
+  else
+    {
+      /* The voltage on external power says nothing about the charge */
+
+      g_pwr.pct = g_pwr.stat == CHGSTAT_DONE ? 100 : -1;
+      switch (g_pwr.stat)
         {
-          return i == 0 ? 0 : t[i - 1][1] + (mv - t[i - 1][0]) *
-                 (t[i][1] - t[i - 1][1]) / (t[i][0] - t[i - 1][0]);
+          case CHGSTAT_WAIT:
+            g_pwr.chg = "wait";
+            break;
+
+          case CHGSTAT_CHARGE:
+            g_pwr.chg = "charge";
+            break;
+
+          case CHGSTAT_DONE:
+            g_pwr.chg = "full";
+            break;
+
+          default:
+            g_pwr.chg = "fault";
+            g_pwr.why = g_pwr.stat == CHGSTAT_TEMP ? "temperature" :
+                        g_pwr.stat == CHGSTAT_BATTERY ? "battery" :
+                        "unknown";
+            break;
         }
     }
 
-  return 100;
+  g_pwr.chg_s = ext && g_pwr.stat == CHGSTAT_CHARGE ? g_pwr.chg_s + 1 : 0;
 }
 
-static void pwr_off(void)
+int pwr_board_write(FAR const char *cmd)
 {
-  sync();
-  while (key_down())
+  int v;
+
+  if (strncmp(cmd, "bat ", 4) == 0)
     {
-      nxsig_usleep(20000);
+      v = atoi(cmd + 4);
+      if (v < 0 || v > 6000)
+        {
+          return -EINVAL;
+        }
+
+      g_mv = v;
+      g_mv_time = clock_systime_ticks();
+      return OK;
     }
 
-  nxsig_usleep(100000);
-  up_irq_save();
-  putreg32(PIN_HOLD, G4 + OMAP_GPIO_CLR);
-  for (; ; )
+  if (strncmp(cmd, "temp ", 5) == 0)
     {
+      v = atoi(cmd + 5);
+      if (v < -40 || v > 120)
+        {
+          return -EINVAL;
+        }
+
+      g_temp = v;
+      g_temp_time = clock_systime_ticks();
+      return OK;
     }
+
+  return -EINVAL;
 }
 
-static int pwr_thread(int argc, FAR char *argv[])
+int pwr_board_extra(FAR char *buf, size_t size)
 {
-  int held = 0;
-  bool ext = ext_power();
-
-  for (; ; )
-    {
-      if (ext_power() != ext)
-        {
-          ext = !ext;
-          g_mv = 0;                    /* supply and battery differ */
-        }
-
-      g_key = key_down();
-      if (g_key)
-        {
-          held += POLL_MS;
-          if (held == LONG_MS)
-            {
-              g_longs++;
-            }
-        }
-      else
-        {
-          if (held > POLL_MS && held < SHORT_MS)
-            {
-              g_presses++;
-            }
-
-          held = 0;
-        }
-
-      nxsig_usleep(POLL_MS * 1000);
-    }
-
   return 0;
 }
 
-static ssize_t pwr_read(FAR struct file *filep, FAR char *buf, size_t len)
+int pwr_board_init(void)
 {
-  char tmp[256];
-  bool known = g_mv > 0 && clock_systime_ticks() - g_mv_time < BAT_STALE;
-  bool ext = ext_power();
-  int n;
+  /* The pins must be as the loader leaves them */
 
-  /* On external power the reading is the supply, not the charge */
-
-  n = snprintf(tmp, sizeof(tmp),
-               "bat_mv=%d bat_pct=%d ext=%d chg_ma=0 key=%d presses=%lu "
-               "longs=%lu raw_mv=%d low=0 temp=-99 chgen=0 gauge=0 "
-               "acr_mah=0 chg=off why=- chg_s=0 chg_now_ma=0\n",
-               known ? g_mv : 0, known && !ext ? pct_from_mv(g_mv) : -1, ext,
-               g_key, (unsigned long)g_presses, (unsigned long)g_longs,
-               known ? g_mv : 0);
-
-  if (filep->f_pos >= n)
-    {
-      return 0;
-    }
-
-  n -= filep->f_pos;
-  n = (size_t)n > len ? (int)len : n;
-  memcpy(buf, tmp + filep->f_pos, n);
-  filep->f_pos += n;
-  return n;
-}
-
-static ssize_t pwr_write(FAR struct file *filep, FAR const char *buf,
-                         size_t len)
-{
-  char tmp[16];
-  int mv;
-
-  if (len >= 3 && strncmp(buf, "off", 3) == 0)
-    {
-      if (ext_power())
-        {
-          return -EBUSY;
-        }
-
-      pwr_off();
-    }
-
-  if (len < 5 || len >= sizeof(tmp) || strncmp(buf, "bat ", 4) != 0)
-    {
-      return -EINVAL;
-    }
-
-  memcpy(tmp, buf, len);
-  tmp[len] = '\0';
-  mv = atoi(tmp + 4);
-  if (mv < 0 || mv > 6000)
-    {
-      return -EINVAL;
-    }
-
-  g_mv = mv;
-  g_mv_time = clock_systime_ticks();
-  return len;
-}
-
-static const struct file_operations g_pwr_fops =
-{
-  .read  = pwr_read,
-  .write = pwr_write,
-};
-
-int omap16xx_power_initialize(void)
-{
-  int ret;
-
-  if ((getreg32(G3 + OMAP_GPIO_DIR) & PIN_KEY) == 0 ||
-      (getreg32(G2 + OMAP_GPIO_DIR) & PIN_NOEXT) == 0 ||
-      (getreg32(G4 + OMAP_GPIO_DIR) & PIN_HOLD) != 0)
-    {
-      return -ENODEV;
-    }
-
-  ret = register_driver("/dev/power", &g_pwr_fops, 0666, NULL);
-  if (ret < 0)
-    {
-      return ret;
-    }
-
-  ret = kthread_create("power", 100, 2048, pwr_thread, NULL);
-  return ret < 0 ? ret : OK;
+  return (getreg32(PWR_G3 + OMAP_GPIO_DIR) & PIN_KEY) == 0 ||
+         (getreg32(PWR_G2 + OMAP_GPIO_DIR) & PIN_NOEXT) == 0 ||
+         (getreg32(PWR_G4 + OMAP_GPIO_DIR) & PIN_HOLD) != 0 ? -ENODEV : OK;
 }

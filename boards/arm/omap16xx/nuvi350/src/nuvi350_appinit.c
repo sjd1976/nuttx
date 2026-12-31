@@ -145,7 +145,7 @@ void board_late_initialize(void)
     }
 #endif
 
-  /* Settings in the flash of the 200, else on the card, like the rest */
+  /* Settings in the flash of an installed unit, else on the card, like the rest */
 
   nuvi_folders(settings, "/mnt/sd");
 

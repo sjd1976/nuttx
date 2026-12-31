@@ -3,20 +3,25 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  *
- * Strictly whitelisted raw-NAND driver for the dual-boot Garmin nuvi 200:
- *   - /dev/mtdcfg   : 1 MiB LittleFS config partition (phys 0x27..0x2e)
- *   - /dev/fwupdate : In-OS Slot A updater (phys 0x18..0x26, 1.875 MiB)
+ * Strictly whitelisted raw-NAND driver for the dual-boot Garmin nuvi 200 and
+ * nuvi 350 (physical blocks 200 / 350):
+ *   - /dev/mtdcfg   : 1 MiB LittleFS config partition (0x27..0x2e /
+ *                     0x2b..0x32)
+ *   - /dev/fwupdate : In-OS Slot A updater, 1.875 MiB (0x18..0x26 /
+ *                     0x1c..0x2a)
  *
  * Hard safety gates:
- *   - Refuses to register unless LCD timing == 319 (nuvi 200), NAND ID is
- *     valid 2048+64 large-page SLC, phys 0x17 starts with 0xea000002
- *     (dual200 monitor), and phys 0x2f starts with "NV20GARM" (Slot B).
- *   - Low-level erase/program refuse any block outside [0x18, 0x2e].
+ *   - Refuses to register unless the LCD timing is that of the unit (319 /
+ *     239), NAND ID is valid 2048+64 large-page SLC, the first block of
+ *     region 0x0e (0x17 / 0x1b) starts with 0xea000002 (our start menu), and
+ *     Slot B (0x2f / 0x33) starts with "NV20GARM" / "NV35GARM".
+ *   - Low-level erase/program refuse any block outside [0x18, 0x2e] /
+ *     [0x1c, 0x32].
  *   - Every erase checks factory bad-block markers (page 0/1 OOB byte 0).
  *   - Every page program checks WP#/fail status and verifies by read-back
  *     (exact compare, before any correction).
- *   - Boot block / X-Loader / NVRAM (0x00..0x16), monitor (0x17), Slot B
- *     (0x2f..0x4d), and Garmin FTL drive (0x4e+) are never writable.
+ *   - Boot block / X-Loader / NVRAM, start menu, Slot B and everything after
+ *     region 0x0e (0x4e+ / 0x69+) are never writable.
  *
  * Every written page carries ECC in its spare bytes (omap16xx_nandecc.h).
  * /dev/mtdcfg corrects on read; older pages without ECC read as before.
@@ -61,20 +66,34 @@
 #define NAND_PPB           64u
 #define NAND_BLK_SZ        (NAND_PAGE_SZ * NAND_PPB)
 
-/* Hard physical block whitelists inside region 0x0e (0x17..0x4d) */
+/* Hard physical block whitelists inside region 0x0e.  Offsets in the region
+ * are the same on both units: +0 start menu, +1 slot A, +0x10 /mnt/cfg,
+ * +0x18 slot B.
+ */
 
-#define NAND_MON_BLK       0x17u
-#define NAND_SLOTA_FIRST   0x18u
-#define NAND_SLOTA_COUNT   15u                 /* 0x18..0x26 = 1.875 MiB */
-#define NAND_CFG_FIRST     0x27u
-#define NAND_CFG_COUNT     8u                  /* 0x27..0x2e = 1.000 MiB */
-#define NAND_SLOTB_BLK     0x2fu
+#ifdef CONFIG_ARCH_BOARD_NUVI200
+#  define NAND_UNIT        "nuvi 200"
+#  define NAND_MON_BLK     0x17u               /* region 0x17..0x4d */
+#  define NAND_LCD_PPL     319u
+#  define SLOT_MAGIC_NUTX  "NV20NUTX"
+#  define SLOT_MAGIC_GARM  "NV20GARM"
+#else
+#  define NAND_UNIT        "nuvi 350"
+#  define NAND_MON_BLK     0x1bu               /* region 0x1b..0x68 */
+#  define NAND_LCD_PPL     239u
+#  define SLOT_MAGIC_NUTX  "NV35NUTX"
+#  define SLOT_MAGIC_GARM  "NV35GARM"
+#endif
+
+#define NAND_SLOTA_FIRST   (NAND_MON_BLK + 0x01u)
+#define NAND_SLOTA_COUNT   15u                 /* 1.875 MiB */
+#define NAND_CFG_FIRST     (NAND_MON_BLK + 0x10u)
+#define NAND_CFG_COUNT     8u                  /* 1.000 MiB */
+#define NAND_SLOTB_BLK     (NAND_MON_BLK + 0x18u)
 #define NAND_WRITE_LO      NAND_SLOTA_FIRST
 #define NAND_WRITE_HI      (NAND_CFG_FIRST + NAND_CFG_COUNT)
 
 #define SLOT_HDR_SIZE      64u
-#define SLOT_MAGIC_NUTX    "NV20NUTX"
-#define SLOT_MAGIC_GARM    "NV20GARM"
 #define NUTTX_LOAD_ADDR    0x10100000u
 #define NUTTX_MAX_RAW      0x00800000u
 
@@ -253,6 +272,16 @@ static bool nand_is_bad_block(uint32_t phys_blk)
       o1[0] == (uint8_t)(row1 & 0xff) &&
       o1[1] == (uint8_t)((row1 >> 8) & 0xff) &&
       o1[2] == (uint8_t)((row1 >> 16) & 0xff))
+    {
+      return false;
+    }
+
+  /* The same, but only the first page is in use (blank pages are not written) */
+
+  if (o0[0] == (uint8_t)(row0 & 0xff) &&
+      o0[1] == (uint8_t)((row0 >> 8) & 0xff) &&
+      o0[2] == (uint8_t)((row0 >> 16) & 0xff) &&
+      o1[0] == 0xff && o1[1] == 0xff && o1[2] == 0xff)
     {
       return false;
     }
@@ -457,9 +486,9 @@ static bool nand_check_dualboot_unlocked(void)
   uint8_t hdr[8];
   uint32_t w0;
 
-  if ((getreg32(OMAP_LCD_TIMING0) & 0x3ffu) != 319u)
+  if ((getreg32(OMAP_LCD_TIMING0) & 0x3ffu) != NAND_LCD_PPL)
     {
-      syslog(LOG_ERR, "nand: not a nuvi 200 LCD timing\n");
+      syslog(LOG_ERR, "nand: not a " NAND_UNIT " LCD timing\n");
       return false;
     }
 
@@ -494,21 +523,23 @@ static bool nand_check_dualboot_unlocked(void)
 
   if (nand_read_col(NAND_MON_BLK, 0, 0, hdr, 4) != OK)
     {
-      syslog(LOG_ERR, "nand: failed reading monitor blk 0x17\n");
+      syslog(LOG_ERR, "nand: failed reading the start menu\n");
       return false;
     }
 
   memcpy(&w0, hdr, 4);
   if (w0 != 0xea000002u)
     {
-      syslog(LOG_ERR, "nand: blk 0x17 bad entry %08lx\n", (unsigned long)w0);
+      syslog(LOG_ERR, "nand: blk 0x%02x bad entry %08lx\n",
+             NAND_MON_BLK, (unsigned long)w0);
       return false;
     }
 
   if (nand_read_col(NAND_SLOTB_BLK, 0, 0, hdr, 8) != OK ||
       memcmp(hdr, SLOT_MAGIC_GARM, 8) != 0)
     {
-      syslog(LOG_ERR, "nand: blk 0x2f missing NV20GARM\n");
+      syslog(LOG_ERR, "nand: blk 0x%02x missing " SLOT_MAGIC_GARM "\n",
+             NAND_SLOTB_BLK);
       return false;
     }
 
@@ -517,7 +548,7 @@ static bool nand_check_dualboot_unlocked(void)
 }
 
 /* =========================================================================
- * MTD driver: /dev/mtdcfg (phys 0x27..0x2e, 1 MiB LittleFS config store)
+ * MTD driver: /dev/mtdcfg (NAND_CFG_*, 1 MiB LittleFS config store)
  *
  * Return values follow what littlefs does with them (lfs_vfs.c hands them
  * through unchanged):
@@ -664,7 +695,7 @@ static struct mtd_dev_s g_cfg_mtd =
 };
 
 /* =========================================================================
- * /dev/fwupdate: in-OS Slot A updater (phys 0x18..0x26, 1.875 MiB)
+ * /dev/fwupdate: in-OS Slot A updater (NAND_SLOTA_*, 1.875 MiB)
  * ========================================================================= */
 
 #ifdef CONFIG_OMAP16XX_FWUPDATE
@@ -1028,9 +1059,10 @@ int omap16xx_nand_initialize(void)
     }
 
   syslog(LOG_INFO,
-         "nand: id=%02x:%02x:%02x:%02x:%02x dual200@0x17 NV20GARM@0x2f OK\n",
+         "nand: id=%02x:%02x:%02x:%02x:%02x menu@0x%02x " SLOT_MAGIC_GARM
+         "@0x%02x OK\n",
          g_nand_id[0], g_nand_id[1], g_nand_id[2],
-         g_nand_id[3], g_nand_id[4]);
+         g_nand_id[3], g_nand_id[4], NAND_MON_BLK, NAND_SLOTB_BLK);
 
   ret = register_mtddriver("/dev/mtdcfg", &g_cfg_mtd, 0666, NULL);
   if (ret < 0)
@@ -1039,7 +1071,8 @@ int omap16xx_nand_initialize(void)
       return ret;
     }
 
-  syslog(LOG_INFO, "nand: /dev/mtdcfg registered (phys 0x27..0x2e, 1 MiB)\n");
+  syslog(LOG_INFO, "nand: /dev/mtdcfg registered (phys 0x%02x..0x%02x)\n",
+         NAND_CFG_FIRST, NAND_CFG_FIRST + NAND_CFG_COUNT - 1);
 
 #ifdef CONFIG_OMAP16XX_FWUPDATE
   ret = register_driver("/dev/fwupdate", &g_fwu_fops, 0666, NULL);
@@ -1050,7 +1083,8 @@ int omap16xx_nand_initialize(void)
   else
     {
       syslog(LOG_INFO,
-             "nand: /dev/fwupdate registered (Slot A 0x18..0x26, 1.875 MiB)\n");
+             "nand: /dev/fwupdate registered (Slot A 0x%02x..0x%02x)\n",
+             NAND_SLOTA_FIRST, NAND_SLOTA_FIRST + NAND_SLOTA_COUNT - 1);
     }
 #endif
 

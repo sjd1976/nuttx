@@ -12,8 +12,8 @@
 #include <nuttx/fs/ioctl.h>
 
 /* /dev/fwupdate ioctls (CONFIG_OMAP16XX_FWUPDATE, omap16xx_nand.c):
- * stages an NV20NUTX Slot A payload (64-byte header + LZ4-HC nuttx.bin)
- * in OMAP_FWU_BUF (0x11c00000, 2 MiB) and writes ONLY phys 0x18..0x26.
+ * stages a Slot A payload (64-byte header + LZ4-HC nuttx.bin)
+ * in OMAP_FWU_BUF (0x11c00000, 2 MiB) and writes ONLY Slot A.
  */
 
 #define FWU200IOC_RESET    _BIOC(0x90)

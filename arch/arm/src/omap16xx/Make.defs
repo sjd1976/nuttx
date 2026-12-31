@@ -36,10 +36,11 @@ CHIP_CSRCS += omap16xx_backlight.c
 endif
 
 ifeq ($(CONFIG_OMAP16XX_POWER),y)
+CHIP_CSRCS += omap16xx_power.c
 ifeq ($(CONFIG_ARCH_BOARD_NUVI200),y)
 CHIP_CSRCS += omap16xx_power200.c
 else
-CHIP_CSRCS += omap16xx_power.c
+CHIP_CSRCS += omap16xx_power350.c
 endif
 endif
 
