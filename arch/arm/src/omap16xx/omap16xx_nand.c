@@ -13,9 +13,13 @@
  *     (dual200 monitor), and phys 0x2f starts with "NV20GARM" (Slot B).
  *   - Low-level erase/program refuse any block outside [0x18, 0x2e].
  *   - Every erase checks factory bad-block markers (page 0/1 OOB byte 0).
- *   - Every page program checks WP#/fail status and verifies by read-back.
+ *   - Every page program checks WP#/fail status and verifies by read-back
+ *     (exact compare, before any correction).
  *   - Boot block / X-Loader / NVRAM (0x00..0x16), monitor (0x17), Slot B
  *     (0x2f..0x4d), and Garmin FTL drive (0x4e+) are never writable.
+ *
+ * Every written page carries ECC in its spare bytes (omap16xx_nandecc.h).
+ * /dev/mtdcfg corrects on read; older pages without ECC read as before.
  ****************************************************************************/
 
 #include <nuttx/config.h>
@@ -37,6 +41,7 @@
 
 #include "arm_internal.h"
 #include "chip.h"
+#include "omap16xx_nandecc.h"
 
 #ifdef CONFIG_OMAP16XX_FWUPDATE
 #  if (CONFIG_RAM_START + CONFIG_RAM_SIZE) > OMAP_FWU_BUF
@@ -87,7 +92,9 @@ struct nand_slot_hdr_s
 };
 
 static mutex_t g_nand_lock = NXMUTEX_INITIALIZER;
-static uint8_t g_verify_buf[NAND_PAGE_SZ];
+static uint8_t g_verify_buf[NAND_PAGE_SZ + NAND_OOB_SZ] aligned_data(4);
+static uint8_t g_prog_buf[NAND_PAGE_SZ + NAND_OOB_SZ] aligned_data(4);
+static uint32_t g_ecc_events;
 static uint8_t g_nand_id[5];
 static bool g_nand_ready;
 
@@ -341,6 +348,9 @@ static int nand_prog_page(uint32_t phys_blk, uint32_t page,
       return memcmp(g_verify_buf, buf, NAND_PAGE_SZ) == 0 ? OK : -EIO;
     }
 
+  memcpy(g_prog_buf, buf, NAND_PAGE_SZ);
+  nandecc_make(g_prog_buf, g_prog_buf + NAND_PAGE_SZ);
+
   nand_w8(NAND_CLE, 0x80);
   nand_w8(NAND_ALE, 0x00);
   nand_w8(NAND_ALE, 0x00);
@@ -349,9 +359,9 @@ static int nand_prog_page(uint32_t phys_blk, uint32_t page,
   nand_w8(NAND_ALE, (uint8_t)((row >> 16) & 0xff));
   nand_delay(8);
 
-  for (i = 0; i < NAND_PAGE_SZ; i++)
+  for (i = 0; i < sizeof(g_prog_buf); i++)
     {
-      nand_w8(NAND_DATA, buf[i]);
+      nand_w8(NAND_DATA, g_prog_buf[i]);
     }
 
   nand_w8(NAND_CLE, 0x10);
@@ -379,7 +389,8 @@ static int nand_prog_page(uint32_t phys_blk, uint32_t page,
       return -EIO;
     }
 
-  ret = nand_read_col(phys_blk, page, 0, g_verify_buf, NAND_PAGE_SZ);
+  ret = nand_read_col(phys_blk, page, 0, g_verify_buf,
+                      sizeof(g_verify_buf));
   if (ret != OK)
     {
       syslog(LOG_ERR, "nand: verify read fail 0x%02lx:%lu\n",
@@ -387,19 +398,57 @@ static int nand_prog_page(uint32_t phys_blk, uint32_t page,
       return ret;
     }
 
-  for (i = 0; i < NAND_PAGE_SZ; i++)
+  for (i = 0; i < sizeof(g_verify_buf); i++)
     {
-      if (g_verify_buf[i] != buf[i])
+      if (g_verify_buf[i] != g_prog_buf[i])
         {
           syslog(LOG_ERR,
                  "nand: verify mismatch 0x%02lx:%lu +%lu got=%02x want=%02x\n",
                  (unsigned long)phys_blk, (unsigned long)page,
-                 (unsigned long)i, g_verify_buf[i], buf[i]);
+                 (unsigned long)i, g_verify_buf[i], g_prog_buf[i]);
           return -EIO;
         }
     }
 
   return OK;
+}
+
+/* Read one page and correct it.  -EILSEQ = more flipped bits than the ECC
+ * can correct; buf then holds the data as read.
+ */
+
+static int nand_read_page_ecc(uint32_t phys_blk, uint32_t page,
+                              FAR uint8_t *buf)
+{
+  uint32_t fixed;
+  int res;
+  int ret;
+
+  ret = nand_read_col(phys_blk, page, 0, g_verify_buf,
+                      sizeof(g_verify_buf));
+  if (ret != OK)
+    {
+      return ret;
+    }
+
+  res = nandecc_correct(g_verify_buf, g_verify_buf + NAND_PAGE_SZ, &fixed);
+  memcpy(buf, g_verify_buf, NAND_PAGE_SZ);
+
+  /* A corrected bit stays flipped until the block is rewritten: do not flood
+   * the log
+   */
+
+  if (res == NANDECC_BAD || (fixed > 0 && g_ecc_events < 16))
+    {
+      g_ecc_events += res != NANDECC_BAD;
+      syslog(res == NANDECC_BAD ? LOG_ERR : LOG_WARNING,
+             "nand: ecc 0x%02lx:%lu %lu bit(s) corrected%s\n",
+             (unsigned long)phys_blk, (unsigned long)page,
+             (unsigned long)fixed,
+             res == NANDECC_BAD ? ", rest UNCORRECTABLE" : "");
+    }
+
+  return res == NANDECC_BAD ? -EILSEQ : OK;
 }
 
 static bool nand_check_dualboot_unlocked(void)
@@ -469,7 +518,21 @@ static bool nand_check_dualboot_unlocked(void)
 
 /* =========================================================================
  * MTD driver: /dev/mtdcfg (phys 0x27..0x2e, 1 MiB LittleFS config store)
+ *
+ * Return values follow what littlefs does with them (lfs_vfs.c hands them
+ * through unchanged):
+ *   - corrected read: the normal block count.  -EUCLEAN, which ftl.c and
+ *     dhara.c take as "corrected", would be a failed read for littlefs.
+ *   - uncorrectable read, bad block, failed program: -EILSEQ, the value of
+ *     LFS_ERR_CORRUPT.  Only then does littlefs use the other copy of its
+ *     metadata, or move the data to another block; -EIO or -EBADMSG would
+ *     end the operation.
  * ========================================================================= */
+
+static int mtdcfg_result(int ret)
+{
+  return ret == -EIO ? -EILSEQ : ret;
+}
 
 static int mtdcfg_erase(FAR struct mtd_dev_s *dev, off_t startblock,
                         size_t nblocks)
@@ -496,7 +559,7 @@ static int mtdcfg_erase(FAR struct mtd_dev_s *dev, off_t startblock,
     }
 
   nxmutex_unlock(&g_nand_lock);
-  return ret == OK ? (int)nblocks : ret;
+  return ret == OK ? (int)nblocks : mtdcfg_result(ret);
 }
 
 static ssize_t mtdcfg_bread(FAR struct mtd_dev_s *dev, off_t startblock,
@@ -519,8 +582,7 @@ static ssize_t mtdcfg_bread(FAR struct mtd_dev_s *dev, off_t startblock,
       uint32_t blk = NAND_CFG_FIRST + (pg_abs / NAND_PPB);
       uint32_t page = pg_abs % NAND_PPB;
 
-      ret = nand_read_col(blk, page, 0, buffer + i * NAND_PAGE_SZ,
-                          NAND_PAGE_SZ);
+      ret = nand_read_page_ecc(blk, page, buffer + i * NAND_PAGE_SZ);
       if (ret != OK)
         {
           break;
@@ -559,7 +621,7 @@ static ssize_t mtdcfg_bwrite(FAR struct mtd_dev_s *dev, off_t startblock,
     }
 
   nxmutex_unlock(&g_nand_lock);
-  return ret == OK ? (ssize_t)nblocks : ret;
+  return ret == OK ? (ssize_t)nblocks : mtdcfg_result(ret);
 }
 
 static int mtdcfg_ioctl(FAR struct mtd_dev_s *dev, int cmd,

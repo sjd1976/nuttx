@@ -14,6 +14,7 @@
 
 #include "arm_internal.h"
 #include "chip.h"
+#include "nuvi_folders.h"
 
 #include <syslog.h>
 #ifdef CONFIG_OMAP16XX_USBNET
@@ -34,6 +35,7 @@ void arm_netinitialize(void)
 
 void board_late_initialize(void)
 {
+  FAR const char *settings = "/mnt/sd";
   int ret;
 
   UNUSED(ret);
@@ -117,6 +119,7 @@ void board_late_initialize(void)
         }
       else
         {
+          settings = NULL;                       /* /mnt/cfg is the real one */
           syslog(LOG_INFO, "nand: /mnt/cfg mounted (littlefs)\n");
 #ifdef CONFIG_OMAP16XX_RTC
           omap16xx_rtc_restore();
@@ -141,6 +144,10 @@ void board_late_initialize(void)
 #endif
     }
 #endif
+
+  /* Settings in the flash of the 200, else on the card, like the rest */
+
+  nuvi_folders(settings, "/mnt/sd");
 
 #ifdef CONFIG_OMAP16XX_CRASHLOG
   /* After the card: log a crash of the previous run to crash.txt */

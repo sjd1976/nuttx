@@ -40,7 +40,7 @@
 #define POLL_MS      20
 #define SHORT_MS     1000
 #define LONG_MS      1500
-#define BAT_STALE    SEC2TICK(60)
+#define BAT_STALE    SEC2TICK(11 * 60)           /* measured every 10 min */
 
 static bool g_key;
 static uint32_t g_presses;
@@ -97,9 +97,16 @@ static void pwr_off(void)
 static int pwr_thread(int argc, FAR char *argv[])
 {
   int held = 0;
+  bool ext = ext_power();
 
   for (; ; )
     {
+      if (ext_power() != ext)
+        {
+          ext = !ext;
+          g_mv = 0;                    /* supply and battery differ */
+        }
+
       g_key = key_down();
       if (g_key)
         {

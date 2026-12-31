@@ -10,6 +10,7 @@ include arm/Make.defs
 HEAD_ASRC  = arm_nommuhead.S
 
 CHIP_CSRCS  = sta206x_irq.c sta206x_timerisr.c sta206x_usbcon.c sta206x_reset.c
+CHIP_CSRCS += nuvi_folders.c
 CHIP_ASRCS  = sta206x_earlyvec.S
 
 ifeq ($(CONFIG_STA206X_WDOG),y)

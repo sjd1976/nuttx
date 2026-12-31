@@ -101,7 +101,10 @@
 
 #  define REGION_FIRST   0x2600u
 #  define REGION_END     0xa600u
-#  define FWU_TEST_FIRST 0x8600u                 /* +12 MB: beyond stock 9.4 MB */
+#  define FWU_TEST_FIRST 0x8e00u                 /* last 3 MB; 0x4600..0x8dff may
+                                                  * hold the boot monitor's copy of
+                                                  * the original firmware
+                                                  */
 
 static bool g_fwu_window;
 #endif
@@ -124,7 +127,6 @@ static struct mnand_part_s g_garmin =
 };
 
 static mutex_t g_lock = NXMUTEX_INITIALIZER;
-static bool g_sector_mode;
 static bool g_ready;
 
 static uint32_t elapsed(uint32_t t0)
@@ -205,7 +207,11 @@ static int mnand_init(void)
     }
   while (ret < 0 || !(ocr & 0x80000000u));
 
-  g_sector_mode = (ocr & 0x40000000u) != 0;      /* live: 0x80ff8080 = byte */
+  /* The soldered chip is byte addressed (OCR 0x80ff8080).  The OCR's own
+   * addressing bit is not used: that reply has no CRC, and one flipped bit
+   * would send every access, writes too, to the wrong place.
+   */
+
 
   if ((ret = sdi_cmd(2, 0, R_LONG, NULL)) < 0 ||
       (ret = sdi_cmd(3, 1u << 16, R_SHORT, NULL)) < 0 ||   /* RCA 1 */
@@ -264,7 +270,7 @@ static int mnand_read_blocks(uint32_t sector, uint32_t *buf, uint32_t nblk)
   DCTRL = 0x93;                                  /* 2^9, card->host, enable */
 
   ret = sdi_cmd(nblk > 1 ? 18 : 17,
-                g_sector_mode ? sector : sector * 512, R_SHORT, NULL);
+                sector * 512, R_SHORT, NULL);
   if (ret == OK)
     {
       t0 = getreg32(STA_FREERUN);
@@ -435,7 +441,7 @@ static int mnand_write_blocks(uint32_t sector, const uint32_t *buf,
   DLEN = nblk * 512;
 
   ret = sdi_cmd(nblk > 1 ? 25 : 24,
-                g_sector_mode ? sector : sector * 512, R_SHORT, NULL);
+                sector * 512, R_SHORT, NULL);
   if (ret == OK)
     {
       DCTRL = 0x91;                              /* 2^9, host->card, enable */
@@ -858,8 +864,7 @@ int sta206x_mnand_initialize(void)
       return ret;
     }
 
-  syslog(LOG_INFO, "mnand: ready (%s addressing)\n",
-         g_sector_mode ? "sector" : "byte");
+  syslog(LOG_INFO, "mnand: ready\n");
   register_blockdriver("/dev/mnand0", &g_mnand_bops, 0444, &g_whole);
 #ifdef CONFIG_STA206X_FWUPDATE
   nuvi_fwupdate_register(&g_fwu_ops);

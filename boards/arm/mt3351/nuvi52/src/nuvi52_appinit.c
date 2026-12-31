@@ -36,6 +36,7 @@
 #endif
 
 #include "chip.h"
+#include "nuvi_folders.h"
 
 #ifdef CONFIG_NET
 void arm_netinitialize(void)
@@ -148,6 +149,8 @@ void board_late_initialize(void)
     }
 #  endif
 #endif
+
+  nuvi_folders("/mnt/garmin", "/mnt/garmin");
 
 #ifdef CONFIG_NUVI52_USBNET
   ret = usbslip_initialize();

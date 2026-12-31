@@ -145,15 +145,27 @@ static uint32_t adc_raw(int ch)
 static int adc_mv(int ch, int mul)
 {
   uint32_t sum = 0;
+  uint32_t lo = UINT32_MAX;
+  uint32_t hi = 0;
+
+  /* The highest and lowest of the four are dropped: single readings can be
+   * far off (seen live: 4510 mV on a 4154 mV battery).
+   */
 
   for (int i = 0; i < 4; i++)
     {
+      uint32_t v;
+
       nxmutex_lock(&g_mt3351_adclock);               /* touch uses the ADC */
-      sum += adc_raw(ch);
+      v = adc_raw(ch);
       nxmutex_unlock(&g_mt3351_adclock);
+
+      sum += v;
+      lo = v < lo ? v : lo;
+      hi = v > hi ? v : hi;
     }
 
-  return (int)((2800u * (sum / 4) + 512) / 1023) * mul;
+  return (int)((2800u * ((sum - lo - hi) / 2) + 512) / 1023) * mul;
 }
 
 /* Li-ion open-circuit voltage -> charge (approximate, aged cell). */
@@ -302,6 +314,10 @@ static void bat_update(void)
 #define CHG_RESTART_MV 4000
 #define CHG_MAX_MV    4250
 #define CHG_MAX_MA    700
+#define CHG_OV_COUNT  3                  /* this many readings above MAX_MV, */
+#define CHG_OV_GAP_MS 60000              /* none this far apart = fault */
+#define CHG_LOW_COUNT 10                 /* readings below RESTART_MV */
+#define CHG_AVG       8                  /* passes, for the "full" check */
 
 enum chg_e
 {
@@ -439,7 +455,12 @@ static void chg_update(void)
   static uint32_t pre_ms;
   static uint32_t total_ms;
   static uint32_t full_ms;
+  static uint32_t ov_gap;
+  static int ov;
+  static int low;
   static int over;
+  static int avg_mv = -1;                /* averages, x 16 */
+  static int avg_ma;
   uint32_t ps = getreg32(PSTAT);
   int bat;
   int sense;
@@ -452,7 +473,8 @@ static void chg_update(void)
       chg_off();
       g_pwr.chg_s = 0;
       pre_ms = total_ms = full_ms = 0;
-      over = 0;
+      over = ov = low = 0;
+      avg_mv = -1;
       chg_set(CHG_OFF, 0);
       return;
     }
@@ -489,17 +511,36 @@ static void chg_update(void)
       why = 4;
     }
 
+  /* Too high: stop at once, but call it a fault only when it comes back.
+   * The readings need not follow each other: a real one drops as soon as
+   * the charger is off.
+   */
+
   if (bat > CHG_MAX_MV)
     {
       chg_off();
-      chg_set(CHG_FAULT, 7);
-      return;
+      ov_gap = 0;
+      if (++ov >= CHG_OV_COUNT)
+        {
+          chg_set(CHG_FAULT, 7);
+          return;
+        }
+
+      why = 7;
+    }
+  else if (ov > 0 && (ov_gap += CHG_PASS_MS) >= CHG_OV_GAP_MS)
+    {
+      ov = 0;
     }
 
   if (why != 0)
     {
       chg_off();
-      chg_set(CHG_PAUSE, why);
+      if (g_pwr.chg != CHG_FULL)          /* full stays full */
+        {
+          chg_set(CHG_PAUSE, why);
+        }
+
       return;
     }
 
@@ -521,13 +562,16 @@ static void chg_update(void)
 
   if (g_pwr.chg == CHG_FULL)
     {
-      if (bat >= CHG_RESTART_MV)
+      low = bat < CHG_RESTART_MV ? low + 1 : 0;
+      if (low < CHG_LOW_COUNT)
         {
           chg_off();
           return;                        /* stays full */
         }
 
       total_ms = full_ms = 0;            /* recharge */
+      low = 0;
+      avg_mv = -1;
     }
 
   total_ms += CHG_PASS_MS;
@@ -549,8 +593,24 @@ static void chg_update(void)
       return;
     }
 
-  full_ms = g_chg_on && bat >= CHG_FULL_MV && ma < CHG_FULL_MA ?
-            full_ms + CHG_PASS_MS : 0;
+  /* Full: judged on averages.  One ADC step is ~5 mV and ~27 mA here, so
+   * single readings hop across both limits.
+   */
+
+  if (g_chg_on)
+    {
+      if (avg_mv < 0)
+        {
+          avg_mv = bat * 16;
+          avg_ma = ma * 16;
+        }
+
+      avg_mv += (bat * 16 - avg_mv) / CHG_AVG;
+      avg_ma += (ma * 16 - avg_ma) / CHG_AVG;
+      full_ms = avg_mv >= CHG_FULL_MV * 16 && avg_ma < CHG_FULL_MA * 16 ?
+                full_ms + CHG_PASS_MS : 0;
+    }
+
   if (full_ms >= CHG_FULL_MS)
     {
       chg_off();

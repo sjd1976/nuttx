@@ -235,6 +235,13 @@ int inode_reserve(FAR const char *path,
   left   = desc.peer;
   parent = desc.parent;
 
+  if (*name == '\0')
+    {
+      /* A soft link in the path has no target: there is no such place */
+
+      goto errout_with_search;
+    }
+
   if (parent != NULL)
     {
       /* Search the ancestors and the parent (X_OK), then require write on

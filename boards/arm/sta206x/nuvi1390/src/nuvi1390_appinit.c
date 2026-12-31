@@ -11,6 +11,7 @@
 #include <unistd.h>
 #include <sys/mount.h>
 #include <nuttx/fs/fs.h>
+#include "nuvi_folders.h"
 #ifdef CONFIG_STA206X_PMIC
 #  include "sta206x_pmic.h"
 #endif
@@ -127,6 +128,8 @@ void board_late_initialize(void)
       }
   }
 #endif
+
+  nuvi_folders("/mnt/garmin", "/mnt/garmin");
 
 #if defined(CONFIG_USBMSC) && !defined(CONFIG_USBMSC_COMPOSITE) && \
     defined(CONFIG_STA206X_USBDEV_ONDEMAND)

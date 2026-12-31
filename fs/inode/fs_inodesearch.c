@@ -755,11 +755,17 @@ int inode_search(FAR struct inode_search_s *desc, FAR struct inode **inodep)
                   if (status < 0)
                     {
                       /* Probably means that the target of the symbolic link
-                       * does not exist.
+                       * does not exist.  Return no name and no place in the
+                       * tree: inode_reserve() must not create the rest of
+                       * the path next to the link.
                        */
 
                       lib_put_tempbuffer(rest);
-                      ret = status;
+                      name  = "";
+                      left  = NULL;
+                      above = NULL;
+                      inode = NULL;
+                      ret   = status;
                       break;
                     }
 
